@@ -19,7 +19,7 @@ Live site: https://romanbodnarchuk.github.io/wisdomtwin-three-rooms/
   $7.4M phase one, 38 minutes human review, 62→91% confidence.
 - NEVER cut the safe-decline beat. Move it earlier, never remove it.
 - Keep the synthetic-data disclosure small in the footer. Do not enlarge it.
-- One CTA only: https://calendly.com/romanbodnarchuk/20min (+ text 416 220 5314).
+- One CTA only: https://calendly.com/romanbodnarchuk/15min (+ text 416 220 5314).
 - Do not regress: 45s cut stays default; investor mode stays behind ?investor; single start button.
 
 ## Shipped
