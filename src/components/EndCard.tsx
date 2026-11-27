@@ -74,7 +74,7 @@ export function EndCard({ endCard, investorMode, onReplay, onRestart }: Props) {
         {endCard.stage >= 5 && (
           <div className="mx-auto mt-4 max-w-lg space-y-4">
             <a
-              href="https://calendly.com/romanbodnarchuk/20min?utm_source=wisdomtwin-demo&utm_medium=three-rooms-film&utm_campaign=demo_film&utm_content=end-cta"
+              href="https://calendly.com/romanbodnarchuk/15min?utm_source=wisdomtwin-demo&utm_medium=three-rooms-film&utm_campaign=demo_film&utm_content=end-cta"
               target="_blank"
               rel="noreferrer"
               data-testid="end-cta"
