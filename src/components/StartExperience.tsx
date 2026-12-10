@@ -2,7 +2,7 @@ import { SyntheticDataDisclosure } from './SyntheticDataDisclosure';
 import { InvestorModeToggle } from './InvestorModeToggle';
 import { trackInvestorEvent } from '../lib/investorAnalytics';
 
-const JUDGMENT_ASSESSMENT_URL = 'https://calendly.com/romanbodnarchuk/15min';
+const JUDGMENT_ASSESSMENT_URL = 'https://calendly.com/romanbodnarchuk/20min';
 
 interface Props {
   investorMode: boolean;
