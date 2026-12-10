@@ -1,4 +1,4 @@
-export const CALENDLY_URL = 'https://calendly.com/romanbodnarchuk/15min';
+export const CALENDLY_URL = 'https://calendly.com/romanbodnarchuk/20min';
 export const FOUNDER_EMAIL = 'roman@wisdomtwin.ai';
 export const FOUNDER_PHONE_DISPLAY = '416 220 5314';
 export const FOUNDER_PHONE_TEL = '+14162205314';
