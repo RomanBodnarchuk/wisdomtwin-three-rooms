@@ -8,7 +8,6 @@ import math
 import os
 import uuid
 import threading
-import hashlib
 from functools import wraps
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -460,13 +459,16 @@ class MemoryStore:
         return scoped[:limit]
 
     def keyword_search(self, role_id: str, terms: list[str], limit: int) -> list[ChunkRecord]:
+        from tokens import keyword_hash
+
         scoped = self.chunks_for_role(role_id)
         if not terms:
             return []
+        hashed = {term: keyword_hash(term) for term in terms}
 
         def score(chunk: ChunkRecord) -> int:
             excerpt = chunk.excerpt.lower()
-            return sum(1 for term in terms if term in excerpt or hashlib.sha256(term.encode()).hexdigest() in chunk.keyword_hashes)
+            return sum(1 for term in terms if term in excerpt or hashed[term] in chunk.keyword_hashes)
 
         ranked = [chunk for chunk in scoped if score(chunk) > 0]
         ranked.sort(key=score, reverse=True)
@@ -919,11 +921,14 @@ class PostgresStore:
         from domain import MONTHLY_CHUNK_QUOTA
 
         roles = {chunk.role_id: _require_role(self, chunk.role_id) for chunk in chunks}
+        tenures = {role_id: self.find_open_tenure(role_id) for role_id in roles}
+        with self._connect() as connection:
+            members = {(str(row[0]), str(row[1])) for row in connection.execute(
+                "SELECT organization_id, id FROM persons WHERE organization_id::text = ANY(%s)",
+                (sorted({str(role.organization_id) for role in roles.values()}),)).fetchall()}
         for chunk in chunks:
-            tenure = self.find_open_tenure(chunk.role_id)
-            role = roles[chunk.role_id]
-            with self._connect() as connection:
-                author = connection.execute("SELECT 1 FROM persons WHERE id=%s AND organization_id=%s", (chunk.author_person_id, role.organization_id)).fetchone()
+            tenure = tenures[chunk.role_id]
+            author = (str(roles[chunk.role_id].organization_id), str(chunk.author_person_id)) in members
             if not tenure or chunk.tenure_id != tenure.id or not author:
                 raise ValueError("Chunk tenure does not belong to the role")
             if len(chunk.embedding) != EMBEDDING_DIMENSIONS:
@@ -1062,8 +1067,10 @@ class PostgresStore:
         _require_role(self, role_id)
         if not terms:
             return []
+        from tokens import keyword_hash
+
         clauses = " OR ".join(["excerpt ILIKE %s" for _ in terms])
-        params: list = [role_id, *[f"%{term}%" for term in terms], [hashlib.sha256(term.encode()).hexdigest() for term in terms], limit]
+        params: list = [role_id, *[f"%{term}%" for term in terms], [keyword_hash(term) for term in terms], limit]
         with self._connect() as connection:
             rows = connection.execute(
                 f"""

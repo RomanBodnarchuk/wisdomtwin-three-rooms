@@ -1,67 +1,79 @@
-# Submission readiness: private candidate only
+# Submission readiness
 
-The current deliverable is an offline, deterministic **candidate NOT FOR SUBMISSION**. It preserves `https://REPLACE_WITH_RAILWAY_PUBLIC_URL/mcp`. No public service origin, real reviewer access, adopted hosted policy, completed provider approval or directory submission is established by this repository.
+**Status, December 23, 2026: code and package ready for deployment. Not deployed, not submitted.** The candidate ZIP keeps the placeholder host `https://REPLACE_WITH_RAILWAY_PUBLIC_URL` and is named NOT FOR SUBMISSION. Passing these checks does not promise acceptance by OpenAI.
 
-## Completed locally
+## Done in this repository
 
-| Item | Evidence and boundary |
+| Requirement | Where |
 | --- | --- |
-| Existing prototype, four-tool contract | Original MVP fixture tests and the current test suite. Exact arguments/defaults are also checked without importing the server. |
-| Portable package and two skills | Root `plugin.json`, `mcp.json`, `skills/query-twin/SKILL.md`, `skills/update-twin/SKILL.md`. No new scaffold or custom UI. |
-| Offline full schema validation | `package_validator.py` uses complete vendored official schemas and pinned snapshot hashes; separate checks cover OpenAI metadata, safe paths, icon dimensions, skill frontmatter and the four-tool boundary. |
-| Deterministic candidate build | `./package.sh --candidate` emits a fixed-order/timestamp/mode ZIP, `.sha256` and `.contents.json`. Parent integration records the final artifact hash and source commit. |
-| Safer auth/index implementation | Corporate signed OIDC, assigned role/source identity, durable encrypted authorization state, current-access source revalidation and metadata-only real indexing are code/test results. Deployment behavior remains to be demonstrated. |
-| Independent review follow-up | Membership-generation/issuance races, SDK refresh replay, deleted Slack threads and bounded 429 handling have synthetic regressions in [REVIEW_FOLLOWUP.md](REVIEW_FOLLOWUP.md). |
-| Four reported interoperability/reliability findings | Provider lifetime/refresh, bounded partial retrieval and shared rate limits, public-client discovery, and explicit generation failures have synthetic regressions in [REVIEW_ROUND2.md](REVIEW_ROUND2.md). External Claude, Z.ai and Grok review access/results remain unverified. |
-| Honest publisher/commerce metadata | Observed verified individual publisher `ROMAN GREGORY BODNARCHUK`; no invented verified company, subscription pitch, checkout or pricing in the listing/skills. |
-| Hosted legal preparation | `privacy-policy.md`, `terms-of-service.md`, `terms.html` are unadopted drafts scoped only to this hosted plugin. Existing website/customer policies are not replaced. |
+| Package format, listing text, icon, two skills, five positive and three negative review cases, release notes | `plugin.json`, `mcp.json`, `assets/`, `skills/`, checked by `./package.sh --check` |
+| Sign-in settings inside the ZIP, required for new submissions | `mcp.json`: OAuth with `cimd`, so there is no client ID or secret to manage |
+| ChatGPT sign-in protocol | Client metadata documents, PKCE, resource binding, RFC 9207 `iss`. ChatGPT's live client document passed this server's rules on December 23, 2026. Linking inside ChatGPT is untested until there is a public host. |
+| Explicit tool annotations | `server.py`; the reasons to enter in the portal are below |
+| Domain verification endpoint | `/.well-known/openai-apps-challenge`, from `OPENAI_APPS_CHALLENGE` |
+| Privacy, terms and support pages | Served at `/privacy`, `/terms` and `/support`; not in effect until step 6 |
+| Access control, citations, deletion, retention, rate limits | Covered by the test suites in [REVIEW_FOLLOWUP.md](REVIEW_FOLLOWUP.md), with synthetic data only |
 
-The original PR review used synthetic Slack fixtures: twelve MVP tests, four tools and ten chunks. It does not prove live Slack or production Postgres. Run the full current suite and record its actual output; no paid embedding or Responses requests were made for this candidate.
+## What blocks submission
 
-## Blocked until Roman completes these actions
+| Blocker | Why it blocks |
+| --- | --- |
+| No public host | OpenAI scans and tests a live HTTPS server. |
+| No sign-in provider or reviewer account | Reviewers need a working login with sample data and no MFA, email or SMS codes. |
+| Slack permission | Slack is the only source. Commercial use needs Slack's approval, and OpenAI does not accept plugins that use a third party's API without authorization. |
+| Embedding API spending | Indexing real messages needs an OpenAI API key and `WISDOMTWIN_ALLOW_PAID_MODEL_APIS=true`. ChatGPT subscriptions do not cover the API. The model page lists `text-embedding-3-small` at [$0.02 per 1M tokens](https://developers.openai.com/api/docs/models/text-embedding-3-small). |
+| Policies not adopted | The release build refuses pages that say they are not in effect. |
+| No walkthrough video | OpenAI requires a recording that shows the test cases. |
 
-| Requirement | Current status | Concrete next action |
-| --- | --- | --- |
-| Verified publisher identity | Individual observed; company verification not established | In the OpenAI developer dashboard, choose the exact verified identity. Match `author.name`, `interface.developerName` and internal `developer_organization` to it. Do not treat WisdomTwin, Inc. as verified. |
-| Legal operator and contact | Proposed WisdomTwin, Inc.; mailbox/authority unverified | Verify entity status, authority, operator/publisher relationship and ownership of `privacy@wisdomtwin.ai`; adopt the hosted drafts and set their effective dates. |
-| Hosted privacy, terms and support | Placeholder links; drafts not published/adopted | Publish the reviewed plugin-specific pages and replace the three placeholder listing URLs. The old `wisdomtwin.ai/privacy` on-premises policy is unsuitable for this hosted flow. Website/support must identify the same publisher. |
-| Public HTTPS MCP deployment | Railway private project exists; no verified service/host | Create the service rooted at `plugin-scaffold`, Postgres with pgvector, Redis, web/worker/beat; configure secrets outside Git and verify `/health` and `/mcp`. |
-| Corporate and MCP authorization | Code/tests only | Configure corporate OIDC, operator-assigned role/provider identities and exact OAuth callbacks. Test signed login, PKCE/resource validation, current entitlement, restart persistence and revocation against real HTTPS. |
-| Slack real/commercial use | Adapter/fixtures only | Obtain applicable Slack/Salesforce commercial authorization; verify the app's history/replies rate class; configure the app and matching workspace/user grant; demonstrate real current-access retrieval before setting activation gates. This PKCE adapter requires a PKCE-enabled Slack app; enabling that setting is one-way without Slack support and needs Roman's explicit approval. Optional server refresh of an existing rotating grant requires the existing app secret and a separate configuration opt-in. A blanket `search.messages` prohibition has not been established. |
-| Model API operation | Spend opt-in remains off | Only with explicit authorization, configure key/embedding model and exercise the real indexed path. Optional Responses mode omits temperature for reasoning. Fixture results do not prove real API availability or cost. |
-| Cleanup and deletion | Code and local behavior; operator execution unverified | Run authenticated role deletion and daily retention on deployed Postgres/worker/beat; verify data/state removal and MCP grant revocation. Distinguish 30-day inactivity eligibility from observed task execution. |
-| MCP domain verification | Challenge unconfigured | In the MCP connection flow, use the portal's actual challenge, configure `OPENAI_APPS_CHALLENGE`, and verify its exact public response. Do not commit it. |
-| Demo/reviewer access | No recording URL or reviewer credentials established | Record the five positive scenarios in a permitted sample workspace. Set `review.demo_recording_url`; enter reviewer access securely in the portal, outside the ZIP. |
-| Google completeness and scope review | Both connectors disabled/unverified | Finish full-content ingestion and provenance, confirm identity/read-only scopes and required Google review. `google-verification/` is preparation, not a request or approval record. |
-| Portal scans/upload/submission | Not performed | Upload the production ZIP only after prerequisites, inspect Metadata & Skills/MCP tool findings and required scans, then explicitly submit. Publication is a separate later dashboard action. |
+Gmail and Google Drive stay off. Gmail needs Google's restricted-scope review. Full message and file indexing and Google refresh tokens are not built. `google-verification/` is preparation, not an approval.
 
-## Package commands and release evidence
+## Reasons for the tool annotations
+
+| Tool | `readOnlyHint` | `destructiveHint` | `openWorldHint` |
+| --- | --- | --- | --- |
+| `connect_business_account` | `false`: records a role connection and returns an authorization link. | `false`: adds or reuses a connection and deletes nothing. | `false`: limited to the caller's own organization, role and approved source. |
+| `ingest_data` | `false`: starts an indexing job and writes to the role's index. | `false`: adds or refreshes index entries and never changes the source. | `false`: reads only the caller's connected workspace. |
+| `query_twin` | `true`: searches and returns cited excerpts. It writes only the service's own activity log and last-used time. | `false`: read-only. | `false`: limited to the caller's role index and its sources. |
+| `list_twins_status` | `true`: lists the caller's connections. It writes only the service's own activity log. | `false`: read-only. | `false`: limited to the caller's role. |
+
+## Release evidence
 
 ```bash
 ./package.sh --check
-./package.sh --candidate --output-dir /workspace/wisdomtwin-plugin-artifacts
+./package.sh --candidate
+MCP_SERVER_URL=https://<host>/mcp PACKAGE_RELEASE_EVIDENCE=<private file> ./package.sh --release
 ```
 
-These modes are offline. The ZIP has exactly five files: `plugin.json`, `mcp.json`, `assets/logo.svg`, and the two skill documents. No fixture data, server code, reviewer credentials, schema snapshots or legal drafts are uploaded in it.
+`--release` replaces the placeholder host in both manifests, then checks the live pages, health, OAuth discovery, anonymous 401 and the authenticated tool list. `PACKAGE_MCP_ACCESS_TOKEN` stays in the environment. It never uploads or submits.
 
-`./package.sh --release` (also the default command) refuses placeholder hosts. Once the real URLs and publisher are reconciled, supply `MCP_SERVER_URL` if staging an endpoint, `PACKAGE_RELEASE_EVIDENCE` as the path to a private JSON evidence record, and `PACKAGE_MCP_ACCESS_TOKEN` in the environment for read-only `tools/list`. Do not place tokens in the evidence file or Git.
+The evidence file is private JSON outside Git. It contains `mcp_url`, `publisher`, `privacy_url`, `terms_url`, `package_files_sha256` for every ZIP member, and `published_pages_sha256` for `websiteURL`, `supportURL`, `privacyPolicyURL` and `termsOfServiceURL`. Its `checks` object holds `verified_publisher`, `hosted_legal_adoption`, `oauth_end_to_end`, `source_revalidation`, `deletion_and_retention`, `third_party_authorization` and `reviewer_access`, each with `result: "passed"`, the `path` to a real record and that file's `sha256`. The tool checks that the records exist and match. It cannot check that they are true.
 
-The evidence object must contain `mcp_url`, `publisher`, `privacy_url`, `terms_url` matching the staged package; `package_files_sha256` for every staged ZIP member; and `published_pages_sha256` keyed by `websiteURL`, `supportURL`, `privacyPolicyURL`, `termsOfServiceURL`. Its `checks` object must contain these factual operator records:
+## Roman's next actions, in order
 
-- `verified_publisher`
-- `hosted_legal_adoption`
-- `oauth_end_to_end`
-- `source_revalidation`
-- `deletion_and_retention`
-- `third_party_authorization`
-- `reviewer_access`
+Agents must not submit. Only Roman clicks Submit or Publish, accepts terms, approves spending or signs in with his own accounts.
 
-Each check has `result: "passed"`, `path` to its nonempty supporting record (relative to the evidence file is supported), and that file's `sha256`. These records document completed work; changing a flag or writing "passed" does not establish it. The validator binds their hashes and exact metadata, checks live page hashes, rejects draft legal pages, verifies health/OAuth discovery and an anonymous 401 challenge, and scans the authenticated four-tool contract. It cannot independently certify corporate authority, contract permission, legal adoption or recorded cleanup outcomes. Those facts require Roman's review of the records. It never submits or publishes a package.
+1. Build the Railway service.
+   - Run `railway login`, then open the existing project `wisdomtwin-plugin`. Add PostgreSQL with pgvector, and Redis.
+   - Add three services from this repository with root directory `plugin-scaffold`: `web` (`python server.py`), `worker` (`celery -A ingest.celery_app worker --loglevel=info`) and one `beat` (`celery -A ingest.celery_app beat --loglevel=info`).
+   - Generate a domain for `web`. On all three services set `WISDOMTWIN_ENV=production`, `PUBLIC_BASE_URL` to that origin, `DATABASE_URL`, `REDIS_URL`, one shared `CONNECTOR_TOKEN_KEY` and `OAUTH_CIMD_CLIENT_IDS=https://chatgpt.com/oauth/client.json`. Leave every source flag off.
+   - Check that `https://<host>/health` answers `ok` and that `https://<host>/privacy` loads.
+2. Set up sign-in.
+   - Create an OIDC web app at your identity provider with redirect URI `https://<host>/oauth/callback/identity` and scopes `openid email`. Set `OIDC_ISSUER`, `OIDC_CLIENT_ID` and, if it has one, `OIDC_CLIENT_SECRET`.
+   - Create a reviewer user with a business email and no MFA. Provision yourself and the reviewer with `python3 admin.py provision --file <path>` in a shell on `web`. Keep those files out of Git.
+3. Decide on the embedding API key. If you approve the spending, set a monthly limit in the OpenAI dashboard, then set `OPENAI_API_KEY` and `WISDOMTWIN_ALLOW_PAID_MODEL_APIS=true`.
+4. Get Slack's permission.
+   - Ask Slack for written approval of this commercial use and for the app's rate class. Until Slack confirms Tier 3, keep `SLACK_HISTORY_RATE_CLASS=restricted`; most questions can then verify only one channel a minute.
+   - In the Slack app, add `https://<host>/oauth/callback/slack` and the user scopes `channels:history`, `groups:history`, `search:read`, `users:read` and `users:read.email`. PKCE must be on. Slack cannot turn it off again without support, so approve that first.
+   - Set `SLACK_CLIENT_ID`, add the Slack workspace and user IDs to each member's provisioning file, then set `SLACK_CONNECTOR_ENABLED=true` and `SLACK_POLICY_APPROVED=true`.
+   - Create a sample workspace with synthetic messages about the Acme pipeline for the reviewer.
+5. Connect ChatGPT.
+   - In ChatGPT, go to Plugins, select the plus button, then **Add custom MCP server**, and enter `https://<host>/mcp`. Sign in as the reviewer and run all eight review cases. If the page shows a different client document URL, add it to `OAUTH_CIMD_CLIENT_IDS`.
+   - Delete the test role and check that access stops.
+6. Adopt the policies. Have counsel review `privacy-policy.md` and `terms-of-service.md`, including governing law, which the terms leave open. Confirm that `privacy@wisdomtwin.ai` receives mail. Then set `LEGAL_PAGES_EFFECTIVE_DATE`.
+7. Record a walkthrough of the review cases, host it at a public HTTPS URL and add it as `review.demo_recording_url` in `plugin.json`. Then run the release build above.
+8. Submit at [platform.openai.com/plugins](https://platform.openai.com/plugins).
+   - Upload `dist/wisdomtwin-plugin.zip` and choose the verified identity `ROMAN GREGORY BODNARCHUK`. To publish as WisdomTwin, Inc., complete business verification first.
+   - Connect the server, put the domain challenge in `OPENAI_APPS_CHALLENGE` and verify it. Fix any findings.
+   - Enter the reviewer login in **Review details**, then select **Submit for review**. After approval, publishing is a separate click.
 
-## Primary requirements checked October 1, 2026
-
-Portable `plugin.json`, root MCP configuration and automatic skill discovery follow [OpenAI packaging guidance](https://developers.openai.com/plugins/build/plugins); full schema snapshots and normalized hashes are documented in [schema provenance](schemas/PROVENANCE.md). Inline OpenAI extension metadata is canonical when present; compatibility fallback remains supported.
-
-OAuth discovery, resource binding, PKCE and per-tool authentication follow [OpenAI authentication guidance](https://developers.openai.com/plugins/build/auth). Required listing links, skill scans, review scenarios, demo and dashboard actions follow the [submission field reference](https://developers.openai.com/plugins/deploy/submission). Source permissions, accurate metadata, published privacy disclosure and restrictions on subscription promotion follow [plugin guidelines](https://developers.openai.com/plugins/plugin-guidelines). Passing local checks is not a promise of acceptance or review timing.
-
-[Slack's current PKCE guidance](https://docs.slack.dev/authentication/using-pkce/) requires enabling PKCE on the app and omitting `client_secret` from its PKCE code exchange. The HTTPS server refresh exchange uses the existing app secret, with no PKCE verifier/challenge. No Slack app settings or real grants were changed here. [Slack rate-limit guidance](https://docs.slack.dev/apis/web-api/rate-limits/) requires respecting `Retry-After`; shared durable app/workspace/method pacing and bounded current-access batches now apply. Temporary failures produce an explicit partial-coverage notice only when other matching evidence is currently verified; otherwise they remain coded failures. Applicable rate class and search pagination still need authorized live validation; ingestion fetches at most one provider page (up to 100 items), even when `max_items` is larger. See [PRODUCTION_LAYOUT.md](PRODUCTION_LAYOUT.md) for service/configuration names and [REVIEW_ROUND2.md](REVIEW_ROUND2.md) for validation and review commands.
+Requirements checked December 23, 2026: [submission](https://developers.openai.com/plugins/deploy/submission), [packaging](https://developers.openai.com/plugins/build/plugins), [sign-in](https://developers.openai.com/plugins/build/auth), [guidelines](https://developers.openai.com/plugins/plugin-guidelines) and [submission errors](https://developers.openai.com/plugins/deploy/submission-errors).

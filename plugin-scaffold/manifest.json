@@ -1,6 +1,6 @@
 {
   "name": "WisdomTwin",
-  "description": "A private prototype for role-scoped business questions and cited source evidence. Slack adapter code is available; production connection is unverified. Gmail and Google Drive remain gated.",
+  "description": "Ask business questions of your assigned role's private index and get answers cited to the source messages. WisdomTwin reads approved business sources with read-only access.",
   "logo": "./assets/logo.svg",
   "privacy_policy_url": "https://REPLACE_WITH_RAILWAY_PUBLIC_URL/privacy",
   "contact": "privacy@wisdomtwin.ai",

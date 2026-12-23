@@ -20,7 +20,7 @@ from store import current_actor, current_store
 from tokens import decrypt_token, encrypt_token
 
 
-def _reconnect(message: str = "Source authorization is unavailable.") -> CodedToolError:
+def reconnect_error(message: str = "Source authorization is unavailable.") -> CodedToolError:
     return CodedToolError(OAUTH_PENDING, message + " Reconnect the source using connect_business_account.")
 
 
@@ -28,8 +28,10 @@ def _bound_payload(store, role_id: str, service: str, ciphertext: str) -> tuple[
     try:
         payload = json.loads(decrypt_token(ciphertext))
     except (InvalidToken, ValueError, TypeError):
-        raise _reconnect("Source authorization could not be read.") from None
-    if not isinstance(payload, dict) or payload.get("subject") != current_actor() or payload.get("role_id") != role_id or payload.get("service") != service:
+        raise reconnect_error("Source authorization could not be read.") from None
+    if not isinstance(payload, dict):
+        raise reconnect_error("Source authorization could not be read.")
+    if payload.get("subject") != current_actor() or payload.get("role_id") != role_id or payload.get("service") != service:
         raise CodedToolError(AUTHORIZATION_REQUIRED, "Source authorization does not belong to this role.")
     role = store.get_role(role_id)
     org = store.get_organization(role.organization_id) if role else None
@@ -47,40 +49,40 @@ def resolve_connector_token(role_id: str, service: str) -> str:
     store = current_store()
     ciphertext = store.get_credential(role_id, service)
     if not ciphertext:
-        raise _reconnect()
+        raise reconnect_error()
     payload, member = _bound_payload(store, role_id, service, ciphertext)
     expiry = payload.get("expires_at", 0)
     if (expiry is None and service == "slack" and payload.get("credential_version") == 2) or (isinstance(expiry, (int, float)) and expiry > time.time()):
         access = payload.get("access_token")
         if isinstance(access, str) and access:
             return access
-        raise _reconnect()
+        raise reconnect_error()
     if service != "slack":
-        raise _reconnect("Source authorization expired.")
+        raise reconnect_error("Source authorization expired.")
     with store.credential_lock(role_id, service) as acquired:
         if not acquired:
             raise CodedToolError(CONNECTOR_FAILED, "Source refresh is in progress. Retry shortly.")
         # Another process may have refreshed/reconnected before this lock was acquired.
         ciphertext = store.get_credential(role_id, service)
         if not ciphertext:
-            raise _reconnect()
+            raise reconnect_error()
         payload, member = _bound_payload(store, role_id, service, ciphertext)
         expiry = payload.get("expires_at", 0)
         if (expiry is None and payload.get("credential_version") == 2) or (isinstance(expiry, (int, float)) and expiry > time.time()):
             access = payload.get("access_token")
             if isinstance(access, str) and access:
                 return access
-            raise _reconnect()
+            raise reconnect_error()
         if (not flag("SLACK_TOKEN_REFRESH_ENABLED") or not os.environ.get("SLACK_CLIENT_ID") or not os.environ.get("SLACK_CLIENT_SECRET")
                 or not payload.get("refresh_token") or payload.get("refresh_expires_at", 0) <= time.time()):
-            raise _reconnect("Slack authorization expired; server refresh is not available.")
+            raise reconnect_error("Slack authorization expired; server refresh is not available.")
         if set(payload.get("scopes", [])) != set(SLACK_USER_SCOPES):
-            raise _reconnect("The stored read-only Slack scope could not be verified.")
+            raise reconnect_error("The stored read-only Slack scope could not be verified.")
         db = security_store()
         epoch = db.subject_epoch(current_actor())
         attempt_key = hashlib.sha256(ciphertext.encode()).hexdigest()
         if db.get("provider_refresh_attempt", attempt_key):
-            raise _reconnect("A previous refresh outcome is uncertain; the single-use token will not be replayed.")
+            raise reconnect_error("A previous refresh outcome is uncertain; the single-use token will not be replayed.")
         # This irreversible-use marker contains only a credential digest; subject
         # revocation must not clear it and accidentally permit a single-use replay.
         db.put("provider_refresh_attempt", attempt_key, {"attempted": True}, 30 * 86400)
@@ -92,13 +94,13 @@ def resolve_connector_token(role_id: str, service: str) -> str:
             with urllib.request.urlopen(request, timeout=15) as response:
                 body = json.loads(response.read(1024 * 1024))
             if not isinstance(body, dict):
-                raise _reconnect("Slack returned an invalid refresh response.")
+                raise reconnect_error("Slack returned an invalid refresh response.")
             if body.get("ok") is not True:
                 if body.get("error") in {"invalid_refresh_token", "invalid_grant", "token_revoked", "invalid_auth", "bad_client_secret", "invalid_client_id"}:
-                    raise _reconnect("Slack rejected the refresh grant.")
+                    raise reconnect_error("Slack rejected the refresh grant.")
                 raise CodedToolError(CONNECTOR_FAILED, "Slack refresh failed. Reconnect if the outcome cannot be confirmed.")
             if body.get("token_type") != "user" or set(str(body.get("scope", "")).replace(",", " ").split()) != set(SLACK_USER_SCOPES) or not body.get("refresh_token"):
-                raise _reconnect("Slack did not return the expected read-only user refresh grant.")
+                raise reconnect_error("Slack did not return the expected read-only user refresh grant.")
             replacement = credential_payload(payload, body=body, token=body.get("access_token"),
                 binding={"team_id": member["slack_team_id"], "user_id": member["slack_user_id"]})
             verify_slack_identity(replacement["access_token"], member)

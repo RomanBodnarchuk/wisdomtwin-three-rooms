@@ -184,4 +184,6 @@ def test_unknown_client_error_never_redirects_to_an_unregistered_callback(authen
     body = response.json()
     assert body.get("error")
     assert body["state"] == STATE
-    assert_issuer_contract(metadata(http), {key: [value] for key, value in body.items()})
+    # RFC 9207 issuer identification belongs to responses delivered to a client
+    # redirect. This error is shown to the browser only, so it carries no iss.
+    assert "iss" not in body

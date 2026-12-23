@@ -36,6 +36,9 @@ TOOLS = {
     "query_twin": (["question", "max_results", "max_tokens"], {"max_results": 10, "max_tokens": 512}, True),
     "list_twins_status": ([], {}, True),
 }
+PLACEHOLDER_ORIGIN = "https://REPLACE_WITH_RAILWAY_PUBLIC_URL"
+CATEGORIES = ("Productivity", "Creativity", "Developer Tools", "Business & Operations", "Data & Analytics", "Communication",
+              "Education & Research", "Security", "Finance", "Healthcare", "Travel", "Entertainment", "Other")
 RELEASE_CHECKS = ("verified_publisher", "hosted_legal_adoption", "oauth_end_to_end", "source_revalidation",
                   "deletion_and_retention", "third_party_authorization", "reviewer_access")
 MAX_BYTES = 5 * 1024 * 1024
@@ -110,8 +113,28 @@ def https_url(value: str, label: str, *, public: bool = False) -> str:
     return value
 
 
+def openai_server_extension(mcp: dict) -> dict:
+    """The one server's OpenAI settings, which the portable MCP schema does not describe."""
+    server = mcp.get("mcpServers", {}).get("wisdomtwin", {})
+    extensions = server.get("extensions", {}) if isinstance(server, dict) else {}
+    require(isinstance(extensions, dict) and set(extensions) == {"com.openai"} and isinstance(extensions["com.openai"], dict),
+            "The MCP server needs only extensions for com.openai")
+    return extensions["com.openai"]
+
+
+def portable_mcp(mcp: dict) -> dict:
+    """mcp.json without OpenAI's per-server extensions.
+
+    OpenAI requires them for public submission, but the published Agent Plugins
+    1.0.0 schema allows no such property, so validate_auth checks them separately.
+    """
+    servers = {name: {key: value for key, value in server.items() if key != "extensions"} if isinstance(server, dict) else server
+               for name, server in mcp.get("mcpServers", {}).items()}
+    return {**mcp, "mcpServers": servers}
+
+
 def validate_schemas(root: Path, plugin: dict, mcp: dict) -> None:
-    for name, value in (("plugin.json", plugin), ("mcp.json", mcp)):
+    for name, value in (("plugin.json", plugin), ("mcp.json", portable_mcp(mcp))):
         filename, sha = SCHEMAS[name]
         path = package_path(root, f"./schemas/official/{filename}")
         require(digest(path.read_bytes()) == sha, f"Official schema snapshot changed: {filename}")
@@ -128,6 +151,47 @@ def one_line(value: object, label: str, limit: int) -> str:
     require(isinstance(value, str) and 0 < len(value) <= limit and "\n" not in value and "\r" not in value,
             f"{label} must be one line with 1–{limit} characters")
     return value
+
+
+def contrast(first: str, second: str) -> float:
+    """WCAG contrast ratio of two #RRGGBB colors."""
+    def luminance(color: str) -> float:
+        channels = [int(color[index:index + 2], 16) / 255 for index in (1, 3, 5)]
+        red, green, blue = (value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in channels)
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    high, low = sorted((luminance(first), luminance(second)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def validate_auth(mcp: dict) -> None:
+    """OpenAI rejects an upload without these settings, and secrets never belong in the ZIP."""
+    entry = mcp["mcpServers"]["wisdomtwin"]
+    extension = openai_server_extension(mcp)
+    require(set(extension) == {"auth"} and isinstance(extension["auth"], dict), "The MCP server needs only an auth setting")
+    auth = extension["auth"]
+    require(set(auth) == {"type", "authorizationUrl", "tokenUrl", "client", "baseScopes"} and auth["type"] == "oauth",
+            "MCP auth must declare OAuth with its authorization and token endpoints, client and scopes")
+    origin = entry["url"].removesuffix("/mcp")
+    for key, path in (("authorizationUrl", "/authorize"), ("tokenUrl", "/token")):
+        require(https_url(auth[key], key) == origin + path, f"{key} must be {path} on the MCP host")
+    client = auth["client"]
+    require(isinstance(client, dict), "MCP auth client must be an object")
+    if client.get("mode") == "provided":
+        require(set(client) == {"mode", "clientId", "tokenEndpointAuthMethod"} and client["tokenEndpointAuthMethod"] == "none",
+                "A provided client is public: declare its ID and the none method, never a secret")
+        one_line(client["clientId"], "clientId", 2048)
+    else:
+        require(client == {"mode": "cimd"}, "The client mode must be cimd or provided")
+    require(auth["baseScopes"] == ["twin:read"], "MCP auth must request exactly twin:read")
+
+
+def stage_origin(value: object, origin: str) -> object:
+    """Replace the placeholder host everywhere in a manifest."""
+    if isinstance(value, dict):
+        return {key: stage_origin(item, origin) for key, item in value.items()}
+    if isinstance(value, list):
+        return [stage_origin(item, origin) for item in value]
+    return value.replace(PLACEHOLDER_ORIGIN, origin) if isinstance(value, str) else value
 
 
 def validate_icon(path: Path) -> None:
@@ -201,10 +265,10 @@ def validate_source_tools(root: Path) -> None:
         require(actual == defaults, f"MCP tool defaults changed: {name}")
 
 
-def validate_metadata(root: Path, plugin: dict, mcp: dict) -> dict[str, bytes]:
+def validate_metadata(root: Path, plugin: dict, mcp: dict, origin: str = PLACEHOLDER_ORIGIN) -> dict[str, bytes]:
     require(plugin["name"] == "wisdomtwin", "Stable plugin name must be wisdomtwin")
     require(re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?", plugin.get("version", "")), "Release metadata needs a semantic version")
-    one_line(plugin.get("description"), "description", 4000)
+    one_line(plugin.get("description"), "description", 1024)
     extension = plugin.get("extensions", {}).get("com.openai", {})
     require(set(extension) <= {"interface", "onboardingSkill", "review", "publication"}, "Unexpected OpenAI extension fields")
     interface = extension.get("interface", {})
@@ -212,8 +276,11 @@ def validate_metadata(root: Path, plugin: dict, mcp: dict) -> dict[str, bytes]:
                "supportURL", "privacyPolicyURL", "termsOfServiceURL", "defaultPrompt", "brandColor", "brandColorDark",
                "composerIcon", "composerIconDark", "logo", "logoDark"}
     require(isinstance(interface, dict) and set(interface) <= allowed, "Unexpected listing fields; this package has no custom UI")
-    for key, maximum in (("displayName", 30), ("shortDescription", 30), ("longDescription", 4000), ("developerName", 80), ("category", 120)):
+    for key, maximum in (("displayName", 30), ("shortDescription", 30), ("developerName", 80)):
         one_line(interface.get(key), key, maximum)
+    require(isinstance(interface.get("longDescription"), str) and 0 < len(interface["longDescription"].strip()) <= 4000,
+            "longDescription must have 1 to 4000 characters")
+    require(interface.get("category") in CATEGORIES, "Choose a category the directory supports")
     author = plugin.get("author", {})
     require(author.get("name") == interface["developerName"], "Author and listing publisher must match")
     one_line(author["name"], "author.name", 120)
@@ -236,9 +303,10 @@ def validate_metadata(root: Path, plugin: dict, mcp: dict) -> dict[str, bytes]:
     for prompt in prompts:
         one_line(prompt, "starter prompt", 128)
         require("@" not in prompt, "Starter prompts must omit app mentions")
-    for key in ("brandColor", "brandColorDark"):
+    for key, background in (("brandColor", "#FFFFFF"), ("brandColorDark", "#212121")):
         if key in interface:
             require(bool(re.fullmatch(r"#[0-9A-Fa-f]{6}", interface[key])), f"Invalid {key}")
+            require(contrast(interface[key], background) >= 2, f"{key} needs 2:1 contrast against {background}")
     result = validate_skills(root)
     for key in ("composerIcon", "composerIconDark", "logo", "logoDark"):
         path = package_path(root, interface.get(key, ""))
@@ -259,16 +327,22 @@ def validate_metadata(root: Path, plugin: dict, mcp: dict) -> dict[str, bytes]:
                 one_line(case.get(key), f"review {key}", 4000)
             if group == "positive":
                 require(case.get("tools_triggered") in TOOLS, "Positive case must name an original tool")
+    publication = extension.get("publication", {})
+    require(set(publication) <= {"release_notes", "countries"}, "Unexpected publication fields")
+    one_line(publication.get("release_notes"), "release_notes", 4000)
     require(review.get("commerce") is False, "This package cannot conduct commerce")
     one_line(review.get("commerce_description"), "commerce_description", 4000)
-    listing_text = " ".join([plugin["description"], interface["shortDescription"], interface["longDescription"], review["commerce_description"]])
+    listing_text = " ".join([plugin["description"], interface["shortDescription"], interface["longDescription"], publication["release_notes"], review["commerce_description"]])
     require(not re.search(r"(?:\$\s*\d|\bUSD\b|\bcheckout\b|\bfree trial\b|\b20 per month\b)", listing_text, re.I), "Listing must not advertise pricing or transactions")
+    require(not re.search(r"\b(?:prototype|demo|trial|beta|candidate|unverified)\b", listing_text, re.I),
+            "The directory rejects trial and demo plugins; the listing must describe the released service")
     require(set(mcp["mcpServers"]) == {"wisdomtwin"}, "Package must declare one server named wisdomtwin")
     entry = mcp["mcpServers"]["wisdomtwin"]
-    require(entry.get("type") == "streamable-http" and set(entry) == {"type", "url"}, "Use one remote MCP URL without bundled credentials")
+    require(entry.get("type") == "streamable-http" and set(entry) == {"type", "url", "extensions"}, "Use one remote MCP URL without bundled credentials")
     url = https_url(entry.get("url", ""), "MCP endpoint")
     require(urlsplit(url).path == "/mcp" and not urlsplit(url).query, "MCP endpoint must end exactly in /mcp")
-    manifest = load_json(package_path(root, "./manifest.json"))
+    validate_auth(mcp)
+    manifest = stage_origin(load_json(package_path(root, "./manifest.json")), origin)
     require(manifest.get("developer_organization") == interface["developerName"], "Internal manifest publisher must match plugin.json")
     require(manifest.get("privacy_policy_url") == interface["privacyPolicyURL"], "Internal manifest privacy URL must match")
     require([tool.get("name") for tool in manifest.get("tools", [])] == list(TOOLS), "Internal manifest must list original four tools")
@@ -387,9 +461,13 @@ def validate_release(root: Path, plugin: dict, mcp: dict, files: dict[str, bytes
             and "authorization_code" in oauth.get("grant_types_supported", []) and "code" in oauth.get("response_types_supported", [])
             and "none" in oauth.get("token_endpoint_auth_methods_supported", []) and "twin:read" in oauth.get("scopes_supported", []),
             "OAuth discovery does not declare the required authorization flow")
-    for key in ("authorization_endpoint", "token_endpoint"):
-        url = https_url(oauth.get(key, ""), key, public=True)
-        require(urlsplit(url).netloc == urlsplit(origin).netloc, f"Unexpected OAuth {key} host")
+    declared = openai_server_extension(mcp)["auth"]
+    for key, setting in (("authorization_endpoint", "authorizationUrl"), ("token_endpoint", "tokenUrl")):
+        require(https_url(oauth.get(key, ""), key, public=True) == declared[setting], f"Live {key} differs from the packaged {setting}")
+    if declared["client"]["mode"] == "cimd":
+        require(oauth.get("client_id_metadata_document_supported") is True,
+                "The package declares cimd, but the live server does not accept client metadata documents")
+    require(oauth.get("authorization_response_iss_parameter_supported") is True, "ChatGPT's stable redirect needs issuer identification")
     token = os.environ.get("PACKAGE_MCP_ACCESS_TOKEN", "")
     require(bool(token), "Set PACKAGE_MCP_ACCESS_TOKEN for an authenticated read-only scan; never store it in evidence")
     status, _, raw = public_request(mcp_url, payload=rpc, token=token)
@@ -454,9 +532,13 @@ def main() -> int:
             return 0
         if not options.candidate:
             if os.environ.get("MCP_SERVER_URL"):
-                mcp["mcpServers"]["wisdomtwin"]["url"] = os.environ["MCP_SERVER_URL"]
+                endpoint = https_url(os.environ["MCP_SERVER_URL"], "MCP_SERVER_URL")
+                require(endpoint.endswith("/mcp"), "MCP_SERVER_URL must end exactly in /mcp")
+                origin = endpoint.removesuffix("/mcp")
+                plugin, mcp = stage_origin(plugin, origin), stage_origin(mcp, origin)
+                require(mcp["mcpServers"]["wisdomtwin"]["url"] == endpoint, "mcp.json already names a different host")
                 validate_schemas(root, plugin, mcp)
-                files = validate_metadata(root, plugin, mcp)
+                files = validate_metadata(root, plugin, mcp, origin)
             validate_release(root, plugin, mcp, files)
         output = options.output_dir or root / "dist"
         name = "wisdomtwin-candidate-NOT-FOR-SUBMISSION.zip" if options.candidate else "wisdomtwin-plugin.zip"
