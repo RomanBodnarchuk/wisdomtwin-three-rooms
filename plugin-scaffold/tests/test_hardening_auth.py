@@ -968,7 +968,7 @@ def test_google_callback_network_calls_run_off_the_event_loop(fixture_server, co
 
     def exchange(url, body):
         seen.append(("exchange", threading.get_ident(), actor_subject.get()))
-        return {"access_token": "synthetic-google-token", "scope": f"openid email {GMAIL_SCOPE}"}
+        return {"access_token": "synthetic-google-token", "scope": f"openid email {GMAIL_SCOPE}", "expires_in": 3599}
 
     def identity(url, *, token):
         seen.append(("identity", threading.get_ident(), actor_subject.get()))

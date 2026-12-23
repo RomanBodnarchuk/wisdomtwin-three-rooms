@@ -3,31 +3,32 @@
 from __future__ import annotations
 
 import os
+from datetime import date
 from urllib.parse import urlsplit
 
 
-DEFAULT_MAX_SOURCE_FETCHES = 4
-DEFAULT_OPENAI_MAX_OUTPUT_TOKENS = 16000
 DEFAULT_OPENAI_REASONING_EFFORT = "low"
 OPENAI_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+OUTPUT_BUDGET_ERROR = "OPENAI_RESPONSES_MAX_OUTPUT_TOKENS must be an integer between 32 and 32768"
 
 
 def flag(name: str, default: str = "false") -> bool:
     return os.environ.get(name, default).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def openai_max_output_tokens() -> int:
-    """Responses output budget. It covers reasoning plus visible text, so it is
-    separate from query_twin's max_tokens, which caps only the visible answer."""
-    raw = os.environ.get("OPENAI_MAX_OUTPUT_TOKENS", "").strip()
-    if not raw:
-        return DEFAULT_OPENAI_MAX_OUTPUT_TOKENS
+def responses_output_budget(answer_target: int) -> int:
+    """Total Responses output budget. It covers reasoning plus visible text, so it is
+    separate from query_twin's max_tokens, the visible answer target. Without an
+    explicit setting the caller's target is the cap: spending never rises by itself."""
+    raw = os.environ.get("OPENAI_RESPONSES_MAX_OUTPUT_TOKENS")
+    if raw is None:
+        return answer_target
     try:
         value = int(raw)
     except ValueError:
-        value = 0
-    if value < 1:
-        raise RuntimeError("OPENAI_MAX_OUTPUT_TOKENS must be a positive integer")
+        raise RuntimeError(OUTPUT_BUDGET_ERROR) from None
+    if not 32 <= value <= 32768:
+        raise RuntimeError(OUTPUT_BUDGET_ERROR)
     return value
 
 
@@ -40,18 +41,15 @@ def openai_reasoning_effort() -> str:
     return raw
 
 
-def max_source_fetches() -> int:
-    """Distinct sources one query may re-fetch, bounding provider rate-limit use."""
-    raw = os.environ.get("WISDOMTWIN_MAX_SOURCE_FETCHES", "").strip()
+def legal_effective_date() -> date | None:
+    """The date the operator adopted the hosted policies. Unset means they are not in effect."""
+    raw = os.environ.get("LEGAL_PAGES_EFFECTIVE_DATE", "").strip()
     if not raw:
-        return DEFAULT_MAX_SOURCE_FETCHES
+        return None
     try:
-        value = int(raw)
+        return date.fromisoformat(raw)
     except ValueError:
-        value = 0
-    if value < 1:
-        raise RuntimeError("WISDOMTWIN_MAX_SOURCE_FETCHES must be a positive integer")
-    return value
+        raise RuntimeError("LEGAL_PAGES_EFFECTIVE_DATE must be a date such as 2027-01-15") from None
 
 
 def local_test_mode() -> bool:
@@ -71,9 +69,13 @@ def local_test_mode() -> bool:
 def validate_runtime() -> None:
     if (flag("WISDOMTWIN_USE_FIXTURES") or flag("WISDOMTWIN_AUTH_DISABLED")) and not local_test_mode():
         raise RuntimeError("Fixture and auth-disabled modes require WISDOMTWIN_ENV=local/test and a loopback host/origin")
-    max_source_fetches()
-    openai_max_output_tokens()
     openai_reasoning_effort()
+    responses_output_budget(512)
+    legal_effective_date()
+    if flag("WISDOMTWIN_ALLOW_PAID_MODEL_APIS") and os.environ.get("WISDOMTWIN_GENERATION_MODE") == "responses" \
+            and os.environ.get("OPENAI_RESPONSES_MAX_OUTPUT_TOKENS") is None:
+        # The caller's answer target alone is spent on reasoning, so every billed call would fail.
+        raise RuntimeError("Responses generation requires an explicit OPENAI_RESPONSES_MAX_OUTPUT_TOKENS")
     # Lazy: auth_provider imports this module. A malformed allowlist then fails
     # deploy.sh --check and admin.py, not only the web service at startup.
     from auth_provider import metadata_document_client_ids
@@ -84,6 +86,11 @@ def validate_runtime() -> None:
 
         if not public_base_url().startswith("https://"):
             raise RuntimeError("Production requires a configured HTTPS PUBLIC_BASE_URL")
-        for name in ("DATABASE_URL", "REDIS_URL", "CONNECTOR_TOKEN_KEY", "OAUTH_CLIENT_ID", "OAUTH_REDIRECT_URIS"):
+        for name in ("DATABASE_URL", "REDIS_URL", "CONNECTOR_TOKEN_KEY"):
             if not os.environ.get(name, "").strip():
                 raise RuntimeError(f"Production requires {name}")
+        static_client = [bool(os.environ.get(name, "").strip()) for name in ("OAUTH_CLIENT_ID", "OAUTH_REDIRECT_URIS")]
+        if any(static_client) != all(static_client):
+            raise RuntimeError("Set OAUTH_CLIENT_ID and OAUTH_REDIRECT_URIS together")
+        if not any(static_client) and not metadata_document_client_ids():
+            raise RuntimeError("Production requires OAUTH_CIMD_CLIENT_IDS, or OAUTH_CLIENT_ID with OAUTH_REDIRECT_URIS")

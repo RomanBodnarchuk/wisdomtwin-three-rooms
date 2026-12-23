@@ -2,6 +2,8 @@
 
 This continues PR [15](https://github.com/RomanBodnarchuk/wisdomtwin-three-rooms/pull/15) from `939edde25ce9d8d83dabe60990df019c3ed982e4`. The original candidate ZIP, diff, source archive and `CHECKPOINT.json` are preserved unchanged. A separate follow-up checkpoint records the exact new source commit and artifact hashes. The original four tools and two packaged skills remain.
 
+This is the historical `187a25f` validation record. The later four-issue follow-up and revised explicit partial-coverage behavior are described in [REVIEW_ROUND2.md](REVIEW_ROUND2.md).
+
 ## Confirmed findings and fixes
 
 | Finding | Resulting behavior | Reproduced evidence |
@@ -46,6 +48,8 @@ The four original files could not be saved to ChatGPT Library. The unchanged pre
 Use [SUBMISSION_READINESS.md](SUBMISSION_READINESS.md) for production blockers and [PRODUCTION_LAYOUT.md](PRODUCTION_LAYOUT.md) for service/configuration names. The ZIP still contains placeholder hosting/legal URLs and is **NOT FOR SUBMISSION**.
 
 ## Independent Claude review and hardening, October 1, 2026
+
+> Historical record of commit `3d41311`. Its test names, counts and some mechanisms changed in the December 23 merge at the end of this file, which describes current behavior.
 
 An independent Claude Code review of `187a25f1eb4bb9f9ff8f344d18839709ab2ab2b2` reported four high, six medium and five low findings in `WisdomTwin-PR15-Claude-Review-2026-10-01.md`, which is held outside Git. The changes below were made on top of that commit; the parent integrator records the resulting commit. The four tool names, arguments, defaults, output shapes and annotations, the stable error codes, the exact strings `I have nothing ingested on that.` and `I only answer questions about this role's business record.`, and the five packaged files are unchanged. No fifth tool was added.
 
@@ -146,3 +150,30 @@ These PostgreSQL paths changed in execution, with no SQL text changed. The isola
 - Only the `PUBLIC_BASE_URL` host is accepted on `/mcp`; a second public hostname gets 421, and the proxy must preserve Host.
 - While refreshes of an allowlisted client metadata document fail, its last good client, including its redirect URIs, keeps serving for up to 24 hours (SEC-1).
 - A stalled name resolver can leave one daemon resolver thread running until the operating system gives up; single-flight and the 60-second backoff limit this to about one per document URL per minute (SEC-2).
+
+## Merge with the provider follow-ups, December 23, 2026
+
+The October 1 hardening and PR 15's later commits (`c244479`, `e6a3604`, `4a86651`) had fixed the same four problems separately. The merge keeps one implementation of each.
+
+| Area | Result |
+| --- | --- |
+| Source grants | PR 15's versioned credentials, reconnect errors and optional Slack refresh. A grant that the provider rejects, such as `token_revoked`, now also asks for a reconnect; PR 15 counted it as one missing source. The internal `GrantUnavailable` error is gone. |
+| Current-access reads | PR 15's batching, shared durable cooldown and partial-coverage notice. Sources whose keyword hashes match the question are read first, and reads stop once three supporting chunks verify. This replaces `WISDOMTWIN_MAX_SOURCE_FETCHES`. |
+| Tier 3 pacing | New. PR 15 spaced reads 1.2 seconds apart but never waited, so even an approved Tier 3 app could verify one channel per question. A question now waits up to 4 seconds in total for its own pacing. It never waits under the default `restricted` class or after a provider 429. |
+| Responses generation | PR 15's explicit `GENERATION_FAILED` replaces the logged extractive fallback. The strict output schema, `safety_identifier`, scaled timeout and `low` default effort stay. `OPENAI_RESPONSES_MAX_OUTPUT_TOKENS` replaces `OPENAI_MAX_OUTPUT_TOKENS`, and paid Responses mode does not start without it. |
+| Public client discovery | The October 1 metadata route, which covers PR 15's adapter and adds `iss` and client metadata documents. |
+| Package | `mcp.json` declares OAuth with `cimd`, which OpenAI now requires; without it an upload fails with `mcp_auth_incomplete`. The validator checks those settings, the category list, color contrast and release notes, and rejects listing text that calls the plugin a prototype, demo or beta. |
+| Hosted pages | `/privacy`, `/terms` and `/support` are rendered from this repository. `LEGAL_PAGES_EFFECTIVE_DATE` puts the policies into effect. |
+| L4 | Fixed. `upsert_chunks` checks authorship with one query instead of one connection per chunk. |
+
+Three existing PR 15 expectations changed. `test_data_review.py`: a missing grant asks for a reconnect instead of claiming that nothing was ingested, and `token_revoked` moved to the grant-rejection tests. `test_oauth_interoperability.py`: an unknown-client error that is shown only in the browser carries no `iss`, because RFC 9207 covers responses sent to a client redirect.
+
+Still deferred: Google refresh tokens and `drive.file` with Google Picker, moving `authorized_callback` checks off the event loop, and reporting skipped-item counts to the user.
+
+### Validation
+
+- Offline suite in a sanitized environment, with paid model APIs, Gmail and Drive off: **625 passed, 61 skipped**. The skipped cases need PostgreSQL.
+- The full PostgreSQL suite and the real Celery, Redis and PostgreSQL worker check run in CI on the pull request. They were not run locally for this merge.
+- A real local server process served the sign-in metadata, the three hosted pages and all four tools with synthetic data. It fetched ChatGPT's live client document from `https://chatgpt.com/oauth/client.json`, sent an authorization request with ChatGPT's callback on to sign-in, and answered 400 to a foreign callback.
+- `./package.sh --candidate` built the same ZIP twice: SHA-256 `1f52e845d40d8fb51d280e8ccf3a658f52b4d0dfebb89376a4d2569a6fde6527`.
+- No Slack, Google, identity-provider or OpenAI API call was made. Nothing was deployed or submitted.

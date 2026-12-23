@@ -9,7 +9,6 @@ import os
 import uuid
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import Literal
 
 import anyio.to_thread
@@ -26,6 +25,7 @@ import service as twin_service
 from auth_provider import MCP_SCOPE, WisdomTwinAuthProvider, auth_is_required, authorization_issuer
 from domain import ROLE_TITLES, connector_enabled
 from oauth_connectors import public_base_url
+from public_pages import PAGE_CSP, render_page
 from runtime import validate_runtime, local_test_mode
 from corporate_login import start_login, finish_login, SESSION_COOKIE, LOGIN_COOKIE
 from provider_binding import authorized_callback, bind_slack, bind_google
@@ -138,10 +138,11 @@ async def health(_: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "service": "wisdomtwin"})
 
 
+@mcp.custom_route("/privacy", methods=["GET"])
 @mcp.custom_route("/terms", methods=["GET"])
-async def terms(_: Request) -> HTMLResponse:
-    page = (Path(__file__).resolve().parent / "terms.html").read_text(encoding="utf-8")
-    return HTMLResponse(page)
+@mcp.custom_route("/support", methods=["GET"])
+async def public_page(request: Request) -> HTMLResponse:
+    return HTMLResponse(render_page(request.url.path), headers={"Content-Security-Policy": PAGE_CSP})
 
 
 @mcp.custom_route("/.well-known/openai-apps-challenge", methods=["GET"])
@@ -272,8 +273,9 @@ def connect_business_account(
     description=(
         "Ingest business communications into the active role namespace. "
         f"Slack is {SLACK_STATE}. Gmail is {GMAIL_STATE}. Google Drive is {DRIVE_STATE}. "
-        "This tool reads enabled source systems and writes vectors and metadata to the role index. "
-        "Gmail currently supplies snippets; Drive supplies names and descriptions."
+        "This tool reads enabled source systems and writes vectors and metadata to the role index."
+        + (" Gmail supplies snippets." if connector_enabled("gmail") else "")
+        + (" Google Drive supplies names and descriptions." if connector_enabled("drive") else "")
     ),
     title="Ingest into the role",
     annotations=ToolAnnotations(

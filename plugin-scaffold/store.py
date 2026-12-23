@@ -184,6 +184,7 @@ class Store(Protocol):
     def pop_secret(self, key: str) -> dict | None: ...
     def save_credential(self, role_id: str, service: str, ciphertext: str) -> None: ...
     def get_credential(self, role_id: str, service: str) -> str | None: ...
+    def replace_credential(self, role_id: str, service: str, expected: str, replacement: str) -> bool: ...
     def role_count_for_domain(self, domain: str) -> int: ...
     def open_tenure_count(self, role_id: str) -> int: ...
 
@@ -566,6 +567,25 @@ class MemoryStore:
     def get_credential(self, role_id: str, service: str) -> str | None:
         return self.credentials.get((role_id, service))
 
+    @contextmanager
+    def credential_lock(self, role_id: str, service: str):
+        with self.lock:
+            lock = self.__dict__.setdefault("_credential_locks", {}).setdefault((role_id, service), threading.Lock())
+        acquired = lock.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                lock.release()
+
+    def replace_credential(self, role_id: str, service: str, expected: str, replacement: str) -> bool:
+        with self.lock:
+            _require_role(self, role_id)
+            if self.credentials.get((role_id, service)) != expected:
+                return False
+            self.credentials[(role_id, service)] = replacement
+            return True
+
     def role_count_for_domain(self, domain: str) -> int:
         org = self.get_organization_by_domain(domain)
         if not org:
@@ -901,11 +921,14 @@ class PostgresStore:
         from domain import MONTHLY_CHUNK_QUOTA
 
         roles = {chunk.role_id: _require_role(self, chunk.role_id) for chunk in chunks}
+        tenures = {role_id: self.find_open_tenure(role_id) for role_id in roles}
+        with self._connect() as connection:
+            members = {(str(row[0]), str(row[1])) for row in connection.execute(
+                "SELECT organization_id, id FROM persons WHERE organization_id::text = ANY(%s)",
+                (sorted({str(role.organization_id) for role in roles.values()}),)).fetchall()}
         for chunk in chunks:
-            tenure = self.find_open_tenure(chunk.role_id)
-            role = roles[chunk.role_id]
-            with self._connect() as connection:
-                author = connection.execute("SELECT 1 FROM persons WHERE id=%s AND organization_id=%s", (chunk.author_person_id, role.organization_id)).fetchone()
+            tenure = tenures[chunk.role_id]
+            author = (str(roles[chunk.role_id].organization_id), str(chunk.author_person_id)) in members
             if not tenure or chunk.tenure_id != tenure.id or not author:
                 raise ValueError("Chunk tenure does not belong to the role")
             if len(chunk.embedding) != EMBEDDING_DIMENSIONS:
@@ -1183,16 +1206,39 @@ class PostgresStore:
         )
 
     @contextmanager
+    def _session_lock(self, key: str):
+        # Session advisory locks survive commit and connection close releases them.
+        # Autocommit keeps the session out of an open transaction while fetch or
+        # refresh work runs, so an idle-in-transaction timeout cannot drop the lock.
+        connection = self._psycopg.connect(
+            self._database_url,
+            autocommit=True,
+            application_name="wisdomtwin-session-lock",
+        )
+        acquired = False
+        try:
+            row = connection.execute(
+                "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+                (key,),
+            ).fetchone()
+            acquired = bool(row and row[0])
+            yield acquired
+        finally:
+            try:
+                if acquired:
+                    connection.execute(
+                        "SELECT pg_advisory_unlock(hashtextextended(%s, 0))",
+                        (key,),
+                    )
+            finally:
+                connection.close()
+
+    @contextmanager
     def job_lock(self, job_id: str):
         # Session advisory locks cover fetch/embed/commit across worker processes.
         # They release on connection close or worker death, so retries can resume.
-        with self._connect() as connection:
-            acquired = connection.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0))", (job_id,)).fetchone()[0]
-            try:
-                yield bool(acquired)
-            finally:
-                if acquired:
-                    connection.execute("SELECT pg_advisory_unlock(hashtextextended(%s,0))", (job_id,))
+        with self._session_lock(job_id) as acquired:
+            yield acquired
 
     def update_job(self, job_id: str, *, status: str, progress: int, chunks_ingested: int) -> JobRecord:
         if self.get_job(job_id) is None:
@@ -1274,6 +1320,19 @@ class PostgresStore:
             return None
         return row[0]
 
+    @contextmanager
+    def credential_lock(self, role_id: str, service: str):
+        with self._session_lock(f"connector:{role_id}:{service}") as acquired:
+            yield acquired
+
+    def replace_credential(self, role_id: str, service: str, expected: str, replacement: str) -> bool:
+        with self._connect() as connection:
+            changed = connection.execute("""UPDATE connector_credentials SET token_ciphertext=%s
+                WHERE role_id=%s AND service=%s AND token_ciphertext=%s""",
+                (replacement, role_id, service, expected)).rowcount
+            connection.commit()
+        return changed == 1
+
     def role_count_for_domain(self, domain: str) -> int:
         org = self.get_organization_by_domain(domain)
         if not org:
@@ -1321,7 +1380,7 @@ for _store_type in (MemoryStore, PostgresStore):
     for _name in ("ensure_officeholder", "find_role", "create_role", "monthly_chunk_count"):
         setattr(_store_type, _name, _guard_scope(getattr(_store_type, _name), "organization"))
     for _name in ("find_open_tenure", "open_tenure", "set_active_role", "record_connection",
-                  "touch_role", "delete_namespace", "save_credential", "get_credential",
+                  "touch_role", "delete_namespace", "save_credential", "get_credential", "replace_credential", "credential_lock",
                   "create_job", "open_tenure_count"):
         setattr(_store_type, _name, _guard_scope(getattr(_store_type, _name), "role"))
 

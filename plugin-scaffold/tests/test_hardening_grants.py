@@ -1,9 +1,9 @@
 """Offline grant lifetime, bounded source re-fetch and Gmail link regressions (H1, H2, M5, L3).
 
-Also the review follow-ups: G1 and F1 (the fetch budget goes to candidates that
-can support the question, and an exhausted budget is never "nothing ingested"),
-G2 (a provider-side grant rejection is a reconnect) and G6 (an unreadable stored
-grant is a reconnect).
+Also the review follow-ups: G1 (provider reads go first to candidates that can
+support the question), G2 (a provider-side grant rejection is a reconnect) and
+G6 (an unreadable stored grant is a reconnect). Shared pacing replaced the
+earlier per-query fetch cap; tests/test_retrieval_recovery.py covers it.
 """
 
 from dataclasses import replace
@@ -26,7 +26,6 @@ from mcp.server.auth.provider import AccessToken
 import connectors
 import ingest
 import provider_binding
-import runtime
 import service
 from errors import CodedToolError
 from oauth_connectors import GMAIL_SCOPE, SLACK_USER_SCOPES, public_base_url
@@ -44,11 +43,7 @@ MESSAGE_TS = "1700000000.000001"
 T0 = 1_790_000_000.0
 HOUR = 3600
 QUESTION = "What is the Acme pipeline stage?"
-SLACK_RECONNECT = "OAUTH_PENDING: Reconnect Slack with connect_business_account to restore cited answers."
-GMAIL_RECONNECT = "OAUTH_PENDING: Reconnect Gmail with connect_business_account to restore cited answers."
-DRIVE_RECONNECT = "OAUTH_PENDING: Reconnect Google Drive with connect_business_account to restore cited answers."
-SOURCE_CHECK_LIMIT = ("CONNECTOR_FAILED: No supporting source verified within this query's source-check limit. "
-                      "Ask a narrower question or retry.")
+PARTIAL = "Partial source coverage"
 EMPTY_CONTEXT = {"answer": "I have nothing ingested on that.", "citations": []}
 GMAIL_URI = "https://mail.google.com/mail/#all/MSG_A"
 LEGACY_GMAIL_URI = "https://mail.google.com/mail/u/0/#inbox/MSG_A"
@@ -67,7 +62,7 @@ def offline(monkeypatch):
     monkeypatch.setattr(provider_binding, "request_json", forbid)
     monkeypatch.setattr(time, "sleep", lambda seconds: pytest.fail("No test may wait on a provider"))
     monkeypatch.delenv("WISDOMTWIN_ALLOW_PAID_MODEL_APIS", raising=False)
-    monkeypatch.delenv("WISDOMTWIN_MAX_SOURCE_FETCHES", raising=False)
+    monkeypatch.delenv("SLACK_HISTORY_RATE_CLASS", raising=False)
 
 
 @pytest.fixture
@@ -75,6 +70,25 @@ def clock(monkeypatch):
     now = SimpleNamespace(value=T0)
     monkeypatch.setattr(time, "time", lambda: now.value)
     return now
+
+
+@pytest.fixture
+def tier3(monkeypatch, clock):
+    """Operator-asserted Tier 3 pacing; short waits advance the synthetic clock and are recorded."""
+    waits = []
+
+    def wait(seconds):
+        waits.append(round(seconds, 3))
+        clock.value += seconds
+
+    monkeypatch.setenv("SLACK_HISTORY_RATE_CLASS", "tier3")
+    monkeypatch.setattr(time, "sleep", wait)
+    return waits
+
+
+def assert_reconnect(caught):
+    assert caught.value.code == "OAUTH_PENDING"
+    assert "Reconnect the source using connect_business_account." in str(caught.value)
 
 
 @pytest.fixture
@@ -245,11 +259,11 @@ def test_rotating_slack_grant_honors_the_provider_lifetime(member, monkeypatch, 
     clock.value = T0 + 12 * HOUR - 1
     assert service.connector_token(member.role.id, "slack") == SLACK_TOKEN
     clock.value = T0 + 12 * HOUR
-    with pytest.raises(service.GrantUnavailable):
+    with pytest.raises(CodedToolError, match="OAUTH_PENDING"):
         service.connector_token(member.role.id, "slack")
     with pytest.raises(CodedToolError) as caught:
         service.query_twin(QUESTION)
-    assert str(caught.value) == SLACK_RECONNECT
+    assert_reconnect(caught)
 
 
 @pytest.mark.parametrize("lifetime", ["soon", [3600], {"seconds": 3600}, float("inf")])
@@ -274,7 +288,7 @@ def test_google_grant_works_until_its_hour_then_query_asks_for_reconnect(member,
     clock.value = T0 + HOUR
     with pytest.raises(CodedToolError) as caught:
         service.query_twin(QUESTION)
-    assert str(caught.value) == GMAIL_RECONNECT
+    assert_reconnect(caught)
     assert len(calls) == 1, "An expired grant must never reach the provider"
     assert all(chunk.excerpt == "" for chunk in member.store.chunks_for_role(member.role.id))
 
@@ -286,7 +300,7 @@ def test_expired_google_grant_fails_the_ingest_tool_before_queueing(member, monk
     monkeypatch.setattr(ingest, "fetch_gmail", lambda *args: pytest.fail("No fetch without a current grant"))
     with pytest.raises(CodedToolError) as caught:
         service.ingest_data("gmail", "budget", 10)
-    assert str(caught.value) == "OAUTH_PENDING: Reconnect Gmail with connect_business_account before ingesting again."
+    assert_reconnect(caught)
     assert member.store.jobs_for_role(member.role.id) == []
 
 
@@ -305,8 +319,7 @@ def test_grant_lapsing_while_queued_fails_the_job_without_a_celery_retry(member,
     clock.value = T0 + HOUR
     with pytest.raises(CodedToolError) as caught:
         ingest.ingest_job(job.id, member.subject)
-    assert caught.value.code == "OAUTH_PENDING"
-    assert "Reconnect Gmail with connect_business_account" in str(caught.value)
+    assert_reconnect(caught)
     assert retries == []
     assert member.store.get_job(job.id).status == "failed"
 
@@ -334,25 +347,29 @@ def test_real_provider_outage_still_retries_with_a_current_grant(member, monkeyp
 
 
 def credential(ns, service_name, **overrides):
-    payload = {"access_token": "synthetic-direct-token", "subject": ns.subject, "role_id": ns.role.id,
-               "service": service_name, "expires_at": None, "team_id": "TEAM_A", "user_id": "USER_A",
+    # Only a version 2 Slack grant may record that the provider set no lifetime.
+    payload = {"credential_version": 2, "access_token": "synthetic-direct-token", "subject": ns.subject,
+               "role_id": ns.role.id, "service": service_name,
+               "expires_at": None if service_name == "slack" else time.time() + HOUR, "team_id": "TEAM_A", "user_id": "USER_A",
                "provider_subject": "GOOGLE_A", **overrides}
     payload = {key: value for key, value in payload.items() if value is not ...}
     ns.store.save_credential(ns.role.id, service_name, encrypt_token(json.dumps(payload)))
 
 
-@pytest.mark.parametrize("service_name,overrides", [
-    ("slack", {"team_id": "TEAM_B"}), ("slack", {"user_id": "USER_B"}),
-    ("slack", {"subject": "another-subject"}), ("slack", {"role_id": "another-role"}),
-    ("slack", {"service": "gmail"}), ("slack", {"access_token": ""}),
-    ("slack", {"expires_at": ...}), ("gmail", {"provider_subject": "GOOGLE_B"}),
-], ids=["slack-team", "slack-user", "subject", "role", "service", "empty-token", "no-expiry-key", "google-subject"])
-def test_identity_mismatch_still_yields_no_token(member, monkeypatch, service_name, overrides):
+@pytest.mark.parametrize("service_name,overrides,code", [
+    ("slack", {"team_id": "TEAM_B"}, "AUTHORIZATION_REQUIRED"), ("slack", {"user_id": "USER_B"}, "AUTHORIZATION_REQUIRED"),
+    ("slack", {"subject": "another-subject"}, "AUTHORIZATION_REQUIRED"), ("slack", {"role_id": "another-role"}, "AUTHORIZATION_REQUIRED"),
+    ("slack", {"service": "gmail"}, "AUTHORIZATION_REQUIRED"), ("slack", {"access_token": ""}, "OAUTH_PENDING"),
+    ("slack", {"expires_at": ...}, "OAUTH_PENDING"), ("slack", {"credential_version": 1}, "OAUTH_PENDING"),
+    ("gmail", {"expires_at": None}, "OAUTH_PENDING"), ("gmail", {"provider_subject": "GOOGLE_B"}, "AUTHORIZATION_REQUIRED"),
+], ids=["slack-team", "slack-user", "subject", "role", "service", "empty-token", "no-expiry-key", "slack-v1-no-expiry",
+        "gmail-no-expiry", "google-subject"])
+def test_identity_mismatch_still_yields_no_token(member, monkeypatch, service_name, overrides, code):
     enable_gmail(monkeypatch)
     credential(member, service_name)
     assert service.connector_token(member.role.id, service_name) == "synthetic-direct-token"
     credential(member, service_name, **overrides)
-    with pytest.raises(service.GrantUnavailable):
+    with pytest.raises(CodedToolError, match=code):
         service.connector_token(member.role.id, service_name)
 
 
@@ -361,11 +378,11 @@ def test_reprovisioned_slack_identity_invalidates_the_stored_grant(member, monke
     index_sources(member, [slack_source(1)])
     security_store().provision(issuer=ISSUER, provider_subject="alice", email=EMAIL, domain="example-corp.com",
         roles=["CRO"], slack_team_id="TEAM_A", slack_user_id="USER_REPLACED", google_subject="GOOGLE_A")
-    with pytest.raises(service.GrantUnavailable):
+    with pytest.raises(CodedToolError, match="AUTHORIZATION_REQUIRED"):
         service.connector_token(member.role.id, "slack")
     with pytest.raises(CodedToolError) as caught:
         service.query_twin(QUESTION)
-    assert str(caught.value) == SLACK_RECONNECT
+    assert caught.value.code == "AUTHORIZATION_REQUIRED"
 
 
 def test_removed_membership_is_still_an_authorization_failure(member, monkeypatch):
@@ -400,10 +417,11 @@ def test_missing_grant_does_not_hide_other_verified_evidence(member, monkeypatch
     fake = serve_slack(monkeypatch, [source])
     result = service.query_twin(QUESTION)
     assert cited(result) == [source["uri"]]
+    assert PARTIAL in result["answer"] and "Reconnect the source" in result["answer"]
     assert fake.calls == ["C01"]
 
 
-def test_every_missing_service_is_named_when_nothing_verifies(member, monkeypatch):
+def test_every_missing_grant_asks_for_a_reconnect_when_nothing_verifies(member, monkeypatch):
     enable_gmail(monkeypatch)
     gmail = index_sources(member, [{"uri": GMAIL_URI, "text": GMAIL_DETAIL["snippet"],
                                     "author_provider_id": "bob@example-corp.com"}], provider="gmail")
@@ -411,13 +429,12 @@ def test_every_missing_service_is_named_when_nothing_verifies(member, monkeypatc
     rank_in_order(monkeypatch, slack + gmail)
     with pytest.raises(CodedToolError) as caught:
         service.query_twin(QUESTION)
-    assert str(caught.value) == ("OAUTH_PENDING: Reconnect Slack and Gmail with connect_business_account "
-                                 "to restore cited answers.")
+    assert_reconnect(caught)
 
 
-# H2: verification is lazy, bounded and keeps evidence that verified before a provider failure.
+# H2: verification is lazy, paced and keeps evidence that verified around a provider failure.
 
-def test_lazy_refetch_makes_at_most_three_successful_fetches_when_ten_chunks_rank(member, monkeypatch):
+def test_lazy_refetch_makes_at_most_three_successful_fetches_when_ten_chunks_rank(member, monkeypatch, tier3):
     bind_slack(member, monkeypatch)
     sources = [slack_source(index) for index in range(1, 11)]
     records = index_sources(member, sources)
@@ -427,9 +444,37 @@ def test_lazy_refetch_makes_at_most_three_successful_fetches_when_ten_chunks_ran
     result = service.query_twin(QUESTION)
     assert fake.calls == ["C01", "C02", "C03"]
     assert cited(result) == [source["uri"] for source in sources[:3]]
+    assert PARTIAL not in result["answer"], "Sources skipped because enough verified are not a coverage gap"
+    assert tier3 == [1.2, 1.2]
 
 
-def test_verified_source_that_does_not_support_the_question_is_neither_cited_nor_counted(member, monkeypatch):
+def test_restricted_pacing_verifies_the_best_source_without_waiting(member, monkeypatch, clock):
+    # Before Slack approves Tier 3, one history read a minute is allowed. The offline
+    # fixture fails on any wait: the first source answers and the gap stays visible.
+    bind_slack(member, monkeypatch)
+    sources = [slack_source(index) for index in range(1, 4)]
+    records = index_sources(member, sources)
+    rank_in_order(monkeypatch, records)
+    fake = serve_slack(monkeypatch, sources)
+    result = service.query_twin(QUESTION)
+    assert fake.calls == ["C01"]
+    assert cited(result) == [sources[0]["uri"]]
+    assert PARTIAL in result["answer"] and "at least 60 seconds" in result["answer"]
+
+
+def test_paced_waits_are_bounded_per_question(member, monkeypatch, tier3):
+    bind_slack(member, monkeypatch)
+    sources = [slack_source(index) for index in range(1, 11)]
+    records = index_sources(member, sources)
+    rank_in_order(monkeypatch, records)
+    fake = serve_slack(monkeypatch, sources, deleted={f"C{index:02d}" for index in range(1, 11)})
+    with pytest.raises(CodedToolError, match="CONNECTOR_FAILED: Source provider is rate limited"):
+        service.query_twin(QUESTION)
+    assert fake.calls == ["C01", "C02", "C03", "C04"]
+    assert sum(tier3) <= service.MAX_PACED_WAIT_SECONDS
+
+
+def test_verified_source_that_does_not_support_the_question_is_neither_cited_nor_counted(member, monkeypatch, tier3):
     bind_slack(member, monkeypatch)
     sources = [slack_source(1, "Quarterly offsite catering menu"), *(slack_source(index) for index in range(2, 6))]
     records = index_sources(member, sources)
@@ -444,7 +489,7 @@ def test_verified_source_that_does_not_support_the_question_is_neither_cited_nor
     assert "catering" not in result["answer"]
 
 
-def test_deleted_source_is_withheld_and_counts_toward_the_fetch_budget(member, monkeypatch):
+def test_deleted_source_is_withheld_and_the_next_one_is_read(member, monkeypatch, tier3):
     bind_slack(member, monkeypatch)
     sources = [slack_source(index) for index in range(1, 11)]
     records = index_sources(member, sources)
@@ -456,59 +501,21 @@ def test_deleted_source_is_withheld_and_counts_toward_the_fetch_budget(member, m
     assert "stage 2 approved" not in result["answer"]
 
 
-@pytest.mark.parametrize("configured,expected_fetches", [(None, 4), ("2", 2), ("6", 6)])
-def test_fetch_cap_is_honored(member, monkeypatch, configured, expected_fetches):
-    if configured is not None:
-        monkeypatch.setenv("WISDOMTWIN_MAX_SOURCE_FETCHES", configured)
-    bind_slack(member, monkeypatch)
-    sources = [slack_source(index) for index in range(1, 11)]
-    records = index_sources(member, sources)
-    rank_in_order(monkeypatch, records)
-    deleted = {f"C{index:02d}" for index in range(1, 5)}
-    fake = serve_slack(monkeypatch, sources, deleted=deleted)
-    if expected_fetches <= 4:
-        # F1: valid sources were left unchecked, so "nothing ingested" would be false.
-        with pytest.raises(CodedToolError) as caught:
-            service.query_twin(QUESTION)
-        assert str(caught.value) == SOURCE_CHECK_LIMIT
-        assert any(row.tool_name == "query_twin" and row.error_code == "CONNECTOR_FAILED"
-                   and row.role_id == member.role.id for row in member.store.audits())
-    else:
-        result = service.query_twin(QUESTION)
-        assert cited(result) == [source["uri"] for source in sources[4:expected_fetches]]
-    assert fake.calls == [f"C{index:02d}" for index in range(1, expected_fetches + 1)]
-
-
-def test_fetch_cap_counts_distinct_sources_not_chunks(member, monkeypatch):
-    monkeypatch.setenv("WISDOMTWIN_MAX_SOURCE_FETCHES", "1")
-    bind_slack(member, monkeypatch)
-    long_source = slack_source(1, " ".join(f"stage{index}" for index in range(700)))
-    records = index_sources(member, [long_source, slack_source(2)])
-    assert len(records) == 3
-    fake = serve_slack(monkeypatch, [long_source, slack_source(2)])
-    hydrated = service.hydrate_sources(records)
-    assert [record.source_uri for record in hydrated] == [long_source["uri"]] * 2
-    assert fake.calls == ["C01"]
-
-
-@pytest.mark.parametrize("value", ["0", "-1", "four", "1.5"])
-def test_invalid_fetch_cap_fails_closed_at_startup(monkeypatch, value):
-    monkeypatch.setenv("WISDOMTWIN_MAX_SOURCE_FETCHES", value)
-    with pytest.raises(RuntimeError, match="WISDOMTWIN_MAX_SOURCE_FETCHES"):
-        runtime.validate_runtime()
-
-
-@pytest.mark.parametrize("failure", ["limited", "broken"])
-def test_provider_failure_after_verified_evidence_returns_a_partial_answer(member, monkeypatch, failure):
+@pytest.mark.parametrize("failure,calls,verified", [
+    ("limited", ["C01", "C02"], [0]),  # The provider's own 429 holds back every later read of that method.
+    ("broken", ["C01", "C02", "C03"], [0, 2]),
+])
+def test_provider_failure_after_verified_evidence_returns_a_partial_answer(member, monkeypatch, tier3, failure, calls, verified):
     bind_slack(member, monkeypatch)
     sources = [slack_source(1), slack_source(2, "Acme pipeline stage 2 withheld text"), slack_source(3)]
     records = index_sources(member, sources)
     rank_in_order(monkeypatch, records)
     fake = serve_slack(monkeypatch, sources, **{failure: {"C02"}})
     result = service.query_twin(QUESTION)
-    assert cited(result) == [sources[0]["uri"]]
+    assert cited(result) == [sources[index]["uri"] for index in verified]
     assert "stage 1 approved" in result["answer"] and "withheld" not in result["answer"]
-    assert fake.calls == ["C01", "C02"], "Fetching stops after the failure"
+    assert PARTIAL in result["answer"]
+    assert fake.calls == calls
     assert all(chunk.excerpt == "" for chunk in member.store.chunks_for_role(member.role.id))
 
 
@@ -516,9 +523,9 @@ def test_provider_failure_after_verified_evidence_returns_a_partial_answer(membe
     ("limited", "CONNECTOR_FAILED: Source provider is rate limited. Retry after at least 60 seconds."),
     ("broken", "CONNECTOR_FAILED: Source revalidation failed. Retry after the provider recovers."),
 ])
-def test_provider_failure_before_any_verification_is_a_coded_failure(member, monkeypatch, failure, message):
+def test_provider_failure_with_nothing_verified_is_a_coded_failure(member, monkeypatch, tier3, failure, message):
     bind_slack(member, monkeypatch)
-    sources = [slack_source(1, "Acme pipeline stage 1 withheld text"), slack_source(2)]
+    sources = [slack_source(1, "Acme pipeline stage 1 withheld text")]
     records = index_sources(member, sources)
     rank_in_order(monkeypatch, records)
     fake = serve_slack(monkeypatch, sources, **{failure: {"C01"}})
@@ -529,14 +536,13 @@ def test_provider_failure_before_any_verification_is_a_coded_failure(member, mon
     assert fake.calls == ["C01"]
 
 
-# G1 and F1: the fetch budget goes to candidates that can support the question first,
-# and running out of it with nothing verified is never "nothing ingested".
+# G1: provider reads go to candidates that can support the question first.
 
 def off_topic(index):
     return slack_source(index, f"Quarterly offsite catering menu option {index}")
 
 
-def test_off_topic_sources_ranked_first_do_not_spend_the_fetch_budget(member, monkeypatch):
+def test_off_topic_sources_ranked_first_do_not_spend_provider_reads(member, monkeypatch, tier3):
     bind_slack(member, monkeypatch)
     sources = [*(off_topic(index) for index in range(1, 5)), *(slack_source(index) for index in range(5, 8))]
     records = index_sources(member, sources)
@@ -548,7 +554,7 @@ def test_off_topic_sources_ranked_first_do_not_spend_the_fetch_budget(member, mo
     assert "catering" not in result["answer"]
 
 
-def test_real_ranking_with_off_topic_hits_first_still_cites_the_supporting_sources(member, monkeypatch):
+def test_real_ranking_with_off_topic_hits_first_still_cites_the_supporting_sources(member, monkeypatch, tier3):
     # The reported case, ranked by the real hybrid_search: the off-topic messages
     # share only stopwords with the question, yet rank ahead of the supporting ones.
     bind_slack(member, monkeypatch)
@@ -566,7 +572,7 @@ def test_real_ranking_with_off_topic_hits_first_still_cites_the_supporting_sourc
     assert sorted(cited(result)) == sorted(source["uri"] for source in sources[5:])
 
 
-def test_pre_hmac_keyword_hashes_still_rank_as_supporting(member, monkeypatch):
+def test_pre_hmac_keyword_hashes_still_rank_as_supporting(member, monkeypatch, tier3):
     bind_slack(member, monkeypatch)
     sources = [*(off_topic(index) for index in range(1, 5)), slack_source(5)]
     records = index_sources(member, sources)
@@ -575,12 +581,12 @@ def test_pre_hmac_keyword_hashes_still_rank_as_supporting(member, monkeypatch):
     rank_in_order(monkeypatch, [*records[:4], legacy])
     fake = serve_slack(monkeypatch, sources)
     result = service.query_twin(QUESTION)
-    # The legacy row is fetched first; the demoted rows then use the rest of the budget.
+    # The legacy row is fetched first; the demoted rows then use the rest of the bounded wait.
     assert fake.calls == ["C05", "C01", "C02", "C03"]
     assert cited(result) == [sources[4]["uri"]]
 
 
-def test_rows_hashed_under_an_earlier_key_are_demoted_not_dropped(member, monkeypatch):
+def test_rows_hashed_under_an_earlier_key_are_demoted_not_dropped(member, monkeypatch, tier3):
     bind_slack(member, monkeypatch)
     sources = [off_topic(1), *(slack_source(index) for index in range(2, 6))]
     records = index_sources(member, sources)
@@ -598,7 +604,7 @@ def test_rows_hashed_under_an_earlier_key_are_demoted_not_dropped(member, monkey
     assert "catering" not in result["answer"]
 
 
-def test_lapsed_grant_ranked_after_the_spent_budget_still_asks_for_a_reconnect(member, monkeypatch):
+def test_lapsed_grant_ranked_last_still_asks_for_a_reconnect(member, monkeypatch, tier3):
     enable_gmail(monkeypatch)
     bind_slack(member, monkeypatch)
     sources = [slack_source(index) for index in range(1, 5)]
@@ -609,11 +615,11 @@ def test_lapsed_grant_ranked_after_the_spent_budget_still_asks_for_a_reconnect(m
     fake = serve_slack(monkeypatch, sources, deleted={"C01", "C02", "C03", "C04"})
     with pytest.raises(CodedToolError) as caught:
         service.query_twin(QUESTION)
-    assert str(caught.value) == GMAIL_RECONNECT
+    assert_reconnect(caught)
     assert fake.calls == ["C01", "C02", "C03", "C04"]
 
 
-def test_grant_is_resolved_once_per_service(member, monkeypatch):
+def test_grant_is_resolved_once_per_service(member, monkeypatch, tier3):
     bind_slack(member, monkeypatch)
     sources = [slack_source(index) for index in range(1, 4)]
     records = index_sources(member, sources)
@@ -631,7 +637,7 @@ def test_grant_is_resolved_once_per_service(member, monkeypatch):
     assert resolved == ["slack"]
 
 
-def test_budget_that_checked_every_candidate_keeps_the_empty_context_answer(member, monkeypatch):
+def test_checking_every_candidate_keeps_the_empty_context_answer(member, monkeypatch, tier3):
     bind_slack(member, monkeypatch)
     sources = [slack_source(index) for index in range(1, 5)]
     records = index_sources(member, sources)
@@ -659,7 +665,7 @@ def test_slack_grant_rejection_asks_for_a_reconnect(member, monkeypatch, error):
     fake = serve_slack(monkeypatch, sources, rejected={"C01": error, "C02": error})
     with pytest.raises(CodedToolError) as caught:
         service.query_twin(QUESTION)
-    assert str(caught.value) == SLACK_RECONNECT
+    assert_reconnect(caught)
     assert fake.calls == ["C01"], "A rejected grant is not tried again for the next source"
 
 
@@ -721,11 +727,8 @@ def unauthorized(request, timeout):
     raise urllib.error.HTTPError(request.full_url, 401, "synthetic revoked grant", Message(), None)
 
 
-@pytest.mark.parametrize("provider,uri,reconnect", [
-    ("gmail", GMAIL_URI, GMAIL_RECONNECT),
-    ("drive", "https://drive.google.com/file/d/FILE_A/view", DRIVE_RECONNECT),
-])
-def test_google_401_asks_for_a_reconnect(member, monkeypatch, provider, uri, reconnect):
+@pytest.mark.parametrize("provider,uri", [("gmail", GMAIL_URI), ("drive", "https://drive.google.com/file/d/FILE_A/view")])
+def test_google_401_asks_for_a_reconnect(member, monkeypatch, provider, uri):
     monkeypatch.setenv("GOOGLE_REVIEW_APPROVED", "true")
     monkeypatch.setenv(f"{provider.upper()}_CONNECTOR_ENABLED", "true")
     credential(member, provider)
@@ -740,7 +743,7 @@ def test_google_401_asks_for_a_reconnect(member, monkeypatch, provider, uri, rec
     monkeypatch.setattr("urllib.request.urlopen", revoked)
     with pytest.raises(CodedToolError) as caught:
         service.query_twin(QUESTION)
-    assert str(caught.value) == reconnect
+    assert_reconnect(caught)
     assert len(calls) == 1
 
 
@@ -772,7 +775,7 @@ def test_slack_grant_rejection_fails_the_job_without_a_celery_retry(member, monk
     job = member.store.create_job(member.role.id, "slack", "pipeline", 10)
     with pytest.raises(CodedToolError) as caught:
         ingest.ingest_job(job.id, member.subject)
-    assert str(caught.value) == "OAUTH_PENDING: Reconnect Slack with connect_business_account before ingesting again."
+    assert_reconnect(caught)
     assert retries == []
     assert member.store.get_job(job.id).status == "failed"
 
@@ -784,7 +787,7 @@ def test_slack_grant_rejection_through_the_ingest_tool_asks_for_a_reconnect(memb
         json.dumps({"ok": False, "error": "token_revoked"}).encode()))
     with pytest.raises(CodedToolError) as caught:
         service.ingest_data("slack", "pipeline", 10)
-    assert str(caught.value) == "OAUTH_PENDING: Reconnect Slack with connect_business_account before ingesting again."
+    assert_reconnect(caught)
     assert [job.status for job in member.store.jobs_for_role(member.role.id)] == ["failed"]
 
 
@@ -802,7 +805,7 @@ def test_google_401_fails_the_job_without_a_celery_retry(member, monkeypatch, cl
     job = member.store.create_job(member.role.id, "gmail", "budget", 10)
     with pytest.raises(CodedToolError) as caught:
         ingest.ingest_job(job.id, member.subject)
-    assert str(caught.value) == "OAUTH_PENDING: Reconnect Gmail with connect_business_account before ingesting again."
+    assert_reconnect(caught)
     assert retries == []
     assert member.store.get_job(job.id).status == "failed"
 
@@ -823,14 +826,14 @@ def test_unreadable_stored_grant_asks_for_a_reconnect(member, monkeypatch, store
         "null": lambda: encrypt_token("null"),
     }[stored]()
     member.store.save_credential(member.role.id, "slack", ciphertext)
-    with pytest.raises(service.GrantUnavailable):
+    with pytest.raises(CodedToolError, match="OAUTH_PENDING"):
         service.connector_token(member.role.id, "slack")
     with pytest.raises(CodedToolError) as caught:
         service.query_twin(QUESTION)
-    assert str(caught.value) == SLACK_RECONNECT
+    assert_reconnect(caught)
     with pytest.raises(CodedToolError) as caught:
         service.ingest_data("slack", "pipeline", 10)
-    assert str(caught.value) == "OAUTH_PENDING: Reconnect Slack with connect_business_account before ingesting again."
+    assert_reconnect(caught)
     assert member.store.jobs_for_role(member.role.id) == []
     bind_slack(member, monkeypatch)
     assert service.connector_token(member.role.id, "slack") == SLACK_TOKEN

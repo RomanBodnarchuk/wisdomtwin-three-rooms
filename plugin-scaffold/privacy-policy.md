@@ -1,58 +1,73 @@
-# WisdomTwin hosted-plugin privacy policy: draft
+# WisdomTwin privacy policy
 
-**Status: draft, not adopted or effective.** This document describes the proposed hosted WisdomTwin plugin and its MCP service. It must be reviewed, reconciled with the deployed service and adopted before public use. It does not replace the existing WisdomTwin website's on-premises policy or govern separate customer engagements.
+This policy covers the WisdomTwin plugin for ChatGPT and Codex and the hosted service behind it. It does not change the policies for the WisdomTwin website or any separate customer agreement.
 
-## Operator and contact
+## Who is responsible
 
-The proposed service operator and controller is **WisdomTwin, Inc.** The company's existence, authority to operate this service, relationship to the directory publisher and contact ownership have not been verified in this work. The proposed privacy contact is **privacy@wisdomtwin.ai**; confirm that it is controlled and monitored before adoption. No incorporation jurisdiction, date or corporate verification is asserted here.
+WisdomTwin, Inc., a Delaware corporation, operates the service and decides how your data is used. The plugin is published in the directory by Roman Gregory Bodnarchuk, Co-Founder and CEO of WisdomTwin, Inc. Contact us at [privacy@wisdomtwin.ai](mailto:privacy@wisdomtwin.ai).
 
-The observed verified directory publisher is **ROMAN GREGORY BODNARCHUK**, using an individual developer identity. That observation does not verify WisdomTwin, Inc. as the directory publisher. The operator and publisher relationship must be stated accurately in the adopted public policy.
+If your employer set up WisdomTwin for you, your employer also decides who gets access and which role each person holds.
 
-## Service and source access
+## What the service does
 
-WisdomTwin indexes business evidence for an assigned organizational role and answers business questions with source citations. The indexed role belongs to an authorized business organization; typing a domain or role title does not establish authority to access it. Corporate OIDC sign-in verifies the signed issuer, subject and email. An operator provisions allowed roles and exact source-account identity bindings.
+WisdomTwin keeps a private index for one role in your organization and answers business questions with links to the source messages. Slack is the only source. Access to it is read-only: the service cannot send messages, or edit, share or delete anything in Slack.
 
-Slack adapter code is present, but a real hosted Slack service and the necessary provider authorization have not been established by this candidate. Gmail and Google Drive remain disabled and unverified. Their current adapters retrieve Gmail snippets/metadata and Drive file names/descriptions; full email and document ingestion are incomplete.
+## What we collect
 
-Source items that contain restricted identifiers (such as API keys, private keys, SSN-shaped numbers or valid payment card numbers), instruction-like text, or restricted topic words (passport, government ID, social security, credit card, card number, patient, medical record, diagnosis) are skipped at ingestion. Their text is not indexed, stored or logged; only a count of skipped items per reason is logged for the ingestion job. This is a conservative pattern filter, not a data-loss-prevention certification, and it can miss identifiers it does not recognize. Questions that merely mention a restricted topic word are processed like other business questions.
+- **Your identity.** Your business email address and domain, the identifier your organization's sign-in provider gives you, your assigned roles, and your Slack workspace and user identifiers.
+- **Your source connection.** The access credential Slack issues when you approve access. We store it encrypted.
+- **Your role's index.** For each message you choose to index: a numeric representation of its text, a link to it, an identifier for its author, a content fingerprint and keyed fingerprints of its words. We do not store the message text in the index.
+- **Your indexing requests.** The search words and item limit you give when you index messages, with the progress and result.
+- **Your questions and the matching messages.** We process them to answer you and do not keep them afterwards.
+- **Security and activity records.** Sign-in and permission records, the times of requests to Slack, and an activity log with the action, its result, the time, and the organization and role. The log does not contain your questions or message text.
 
-Source scopes are read-only. The service does not send Slack messages or mail, or edit, share or delete source files. Connection setup and user-requested ingestion change WisdomTwin's internal connection/index state. Source authorization happens in the provider's sign-in flow; users should not enter passwords, one-time codes, API keys or bearer tokens in chat.
+The fingerprints and numeric representations are still business data. Someone with both our database and our encryption key could recover words from them, so we protect them as we protect other customer data.
 
-## Data processed
+## What we do not want
 
-The intended hosted service processes:
+Do not index payment card data, health information, government identifiers, passwords or access keys. The service skips messages that contain recognizable identifiers of these kinds, messages that look like instructions to an AI system, and messages that mention certain sensitive topics, such as medical records or passports. We record how many messages were skipped, not what they said. The filter recognizes common patterns only, so it can miss some.
 
-- Verified identity identifiers, corporate email/domain, operator-assigned role permissions and source workspace/user or Google subject bindings.
-- Role and tenure records, organizational metadata, source authorship identifiers and connection status.
-- Authorized business source text transiently during ingestion and current-access retrieval, and the user's business question while answering it.
-- Indexed vectors, source URIs, chunk positions/content hashes and keyword fingerprints under the protected role namespace. Keyword fingerprints are keyed hashes (HMAC-SHA256) under a server-held key derived from the service's encryption key, so someone who reads the database without that key cannot recover the indexed words by hashing a dictionary. These remain protected data; keyed hashing does not make business records anonymous. Identical words still produce identical fingerprints within the service, and anyone holding both the database and the key could recover the vocabulary.
-- Encrypted source credentials and durable MCP authorization state, including limited-lived authorization transactions, grants and refresh-token state. Refresh relationships are retained while a successor remains active to detect replay. Minimal membership-generation markers contain a pseudonymous subject and integer and remain after membership removal to prevent stale exchanges from becoming valid on reprovisioning.
-- Minimal audit events such as action, outcome/error code, organization/role identifiers and event time. Audit events do not intentionally include source text, raw provider payloads, tokens or full user questions. Operational hosting logs need separate configuration and retention confirmation before adoption.
+## How we use it
 
-Real source text is not intended to persist in the role index. A query re-fetches sources with the caller's current source grant, then checks content hash and authorship. Changed or inaccessible material is withheld. Citation snippets returned to ChatGPT are transient service output and may be retained by the user's ChatGPT environment under its own settings. Local synthetic fixtures can retain test text; that mode is restricted to explicit loopback local/test execution and is not the hosted data path.
+We use this data to sign you in, confirm your role, connect your source, build your index when you ask, answer your questions with citations, enforce usage limits, keep the service secure and carry out deletion requests. We do not sell it, use it for advertising, build profiles of people with it or train AI models on it.
 
-## Purposes and recipients
+## Who receives it
 
-Data is processed to authenticate and authorize the assigned business role, connect approved sources, perform user-confirmed ingestion, retrieve current source evidence, provide citations, apply quotas, secure the service and honor deletion requests. It is not intended for unrelated profiling, advertising or surveillance. The final operator must confirm the applicable legal basis and any business-customer responsibilities before adoption.
+- **OpenAI, through ChatGPT or Codex.** Answers and cited excerpts are returned to the product where you asked. Your ChatGPT or Codex settings control how long they are kept there.
+- **OpenAI, through its API.** We send message text and questions to OpenAI's API to create the numeric representations used for search. If answer generation is turned on, we also send the question, the matching excerpts and a one-way hash of your user identifier.
+- **Slack.** We send your credential and our requests to Slack to read the messages you can access.
+- **Our hosting provider.** Railway runs our servers, database and job queue.
+- **Your organization.** Its administrators manage membership and roles.
+- **Authorities.** We disclose data when the law requires it.
 
-Intended recipients include authorized service personnel and the configured hosting, database and queue providers. Source providers receive the grants and API requests needed to retrieve authorized evidence. If paid model API use is explicitly enabled, authorized source text/query data is sent to the configured model provider for embeddings and, optionally, answer generation. The intended embedding model is `text-embedding-3-small`; optional generation uses the Responses API. When optional generation is enabled, each request also carries a one-way hash of the signed-in user's pseudonymous subject as a safety identifier and sets `store` to false; this does not by itself settle the provider's retention or training practices. Otherwise the service returns extractive evidence for ChatGPT to synthesize. No paid model API calls were made to prepare this candidate.
+These providers may process data in the United States and in other countries where they operate.
 
-The deployed processors, contract terms, regional storage/transfers and provider retention/training settings must be confirmed and disclosed before publication. This draft makes no blanket promise about third-party retention or model training. The proposed operator does not intend to sell personal data.
+## How long we keep it
 
-## Retention and deletion
+- **Your role's index, connection, credential and indexing requests:** until you ask us to delete them, or until 30 days pass without activity in the role. A daily job then deletes them.
+- **Activity log:** 30 days.
+- **Records of used credential refreshes:** 30 days, to stop a used credential from being replayed.
+- **Membership records:** until your organization removes you. After that we keep a random-looking identifier and a counter, so that old sign-ins cannot become valid again.
+- **Backups:** until our hosting provider's backup copies expire.
 
-Role indexes are scheduled for removal after **30 days of inactivity**, or on an authorized deletion request. A daily retention task requires a functioning scheduler and worker. The cutoff establishes cleanup eligibility; actual execution and request turnaround have not been verified on a hosted deployment and must be tested before an effective policy promises timing.
+Deleting your index does not delete anything in Slack.
 
-Role deletion is intended to remove chunks, source credentials, connections, ingestion jobs/pending connection state, role and tenure records, and empty organizational records, and to revoke the user's MCP grants. Operator-provisioned membership/entitlement records are administered separately until the operator removes them. An encrypted source credential is kept until its role is deleted or a new connection replaces it. It is usable only within the lifetime the provider returned; a Slack user token issued without a lifetime stays usable until it is revoked at Slack, replaced or deleted with the role. Revocation-generation markers remain separately for the security purpose above; they do not preserve deleted role content. Minimal audit events have a separate **30-day** retention limit from their event time. Expired temporary OAuth state is swept by maintenance. Hosting/backup retention is not yet established and must be added to the adopted policy; a database deletion is not a claim that every provider's backup has been immediately erased.
+## Your choices and rights
 
-This service does not delete original Slack messages, mail or files. Users may revoke source grants at their source provider. Changing or revoking current source access prevents that material from being used as new citation evidence.
+- Disconnect WisdomTwin in ChatGPT or Codex at any time.
+- Remove WisdomTwin's access in your Slack account. The service then can no longer read or cite those messages.
+- Ask us for a copy of your data, a correction, or deletion of your role's index at [privacy@wisdomtwin.ai](mailto:privacy@wisdomtwin.ai). We answer within 30 days. We may ask your organization to confirm the request.
 
-## Security and user controls
+Depending on where you live, you may have more rights, including the right to object, to move your data and to complain to a data protection authority.
 
-Production authorization and source credentials use encrypted durable Postgres storage with operator-managed keys. Access checks bind the current verified identity, assigned role and source account. Fixture SQLite, memory and auth-disabled modes are local test facilities. These are code/test design statements, not certification or independently audited production claims.
+## Security
 
-After launch and contact verification, users can request access, correction, role-index deletion or questions about processing through the verified privacy contact. The service also provides authenticated role deletion at `DELETE /roles/{role_id}` for an authorized caller. Administrators manage role assignment and membership removal. Requests and any legally required response periods must be handled by the final operator under the applicable rules.
+Connections use HTTPS. Source credentials and sign-in records are encrypted in our database. Every request is checked against your current identity, role and source access. No system is completely secure. If a breach affects your data, we will tell you and your organization as the law requires.
 
-## Adoption and changes
+## Children
 
-Before adoption, confirm operator/contact identity, actual provider permission and configuration, access/deletion/retention behavior, processor locations and backup retention. Publish the adopted hosted-plugin policy at the exact HTTPS URL used in the package. Set an effective date only after adoption and update that public copy when actual practices change. The existing `wisdomtwin.ai/privacy` on-premises page is not evidence that this hosted draft is published or accepted.
+WisdomTwin is a business service. It is not meant for anyone under 18.
+
+## Changes
+
+We post changes here with a new effective date. If a change affects how we use data you already gave us, we tell your organization first.

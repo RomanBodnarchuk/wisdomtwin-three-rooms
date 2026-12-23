@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import secrets
 import json
-import time
 import hashlib
+import math
+import time
+from contextlib import nullcontext
 from dataclasses import replace
 import uuid
 import contextvars
@@ -14,10 +16,8 @@ from collections import Counter
 from functools import wraps
 from datetime import date, datetime, timezone
 
-from cryptography.fernet import InvalidToken
-
 from chunking import chunk_text
-from connectors import fetch_drive, fetch_gmail, fetch_slack, use_fixtures
+from connectors import use_fixtures
 from domain import (
     COMING_SOON,
     MONTHLY_CHUNK_QUOTA,
@@ -39,33 +39,17 @@ from errors import (
 from generation import EMPTY_CONTEXT, NON_BUSINESS_REFUSAL, answer_from_context, is_non_business
 from oauth_connectors import google_authorize_url, new_pkce, slack_authorize_url, public_base_url
 from retrieval import _terms, hybrid_search
-from runtime import max_source_fetches
 from store import ChunkRecord, actor_subject, current_actor, current_store, retention_cutoff
-from tokens import decrypt_token, keyword_hash
+from tokens import keyword_hash
 from safety import identifier_or_injection, restricted_topic, skip_reason, unsafe_text
 
 _call_audited = contextvars.ContextVar("wisdomtwin_call_audited", default=False)
 
 # query_twin never cites more than this many chunks, so it never verifies more.
 MAX_CITED_CHUNKS = 3
-_SERVICE_NAMES = {"slack": "Slack", "gmail": "Gmail", "drive": "Google Drive"}
-
-
-class GrantUnavailable(Exception):
-    """The caller has no current source grant: missing, expired or bound to another identity."""
-
-    def __init__(self, service: str) -> None:
-        self.service = service
-        super().__init__(f"No current {service} grant")
-
-
-def _service_names(services: list[str]) -> str:
-    names = list(dict.fromkeys(_SERVICE_NAMES.get(service, service) for service in services))
-    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
-
-
-def reconnect_error(services: list[str], purpose: str) -> CodedToolError:
-    return CodedToolError(OAUTH_PENDING, f"Reconnect {_service_names(services)} with connect_business_account {purpose}.")
+# Tier 3 pacing leaves 1.2 seconds between reads of one Slack method. One question may
+# wait this long in total to read more channels; the restricted 60-second pace never waits.
+MAX_PACED_WAIT_SECONDS = 4.0
 
 
 def audited_tool(function):
@@ -213,13 +197,9 @@ def ingest_data(service: str, query: str, max_items: int = 1000) -> dict:
             QUOTA_EXCEEDED,
             f"max_items exceeds the free-tier monthly quota of {MONTHLY_CHUNK_QUOTA} chunks.",
         )
-    # Queued job status carries no error code, so a lapsed grant is reported
-    # here; the worker re-checks it in case the grant lapses while queued.
-    try:
+    if not use_fixtures():
+        # Surface reconnect before returning a queued job which cannot authenticate.
         connector_token(role.id, service)
-    except GrantUnavailable:
-        _audit("ingest_data", error_code=OAUTH_PENDING, organization_id=role.organization_id, role_id=role.id)
-        raise reconnect_error([service], "before ingesting again") from None
     job = store.create_job(role.id, service, query, max_items)
     _audit("ingest_data", organization_id=role.organization_id, role_id=role.id)
     if os.environ.get("REDIS_URL", "").strip():
@@ -263,6 +243,7 @@ def query_twin(question: str, max_results: int = 10, max_tokens: int = 512) -> d
     ranked = hybrid_search(store, role_id=role.id, question=question, embedding=embedding,
                            limit=max(1, min(max_results, 10)))
     chunks = [item.chunk for item in ranked]
+    source_failures = []
     question_terms = set(_terms(question))
 
     def supports(chunk: ChunkRecord) -> bool:
@@ -272,16 +253,19 @@ def query_twin(question: str, max_results: int = 10, max_tokens: int = 512) -> d
         chunks = [chunk for chunk in chunks if supports(chunk)]
     else:
         # A chunk whose stored keyword hashes share no question term cannot pass
-        # `supports`, so it must not spend the per-query fetch budget first.
+        # `supports`, so it must not use up the shared provider rate limit first.
         # Demote, do not drop: rows hashed under another key still verify.
         # Bare SHA-256 hashes are pre-HMAC rows awaiting re-indexing.
         wanted = ({keyword_hash(term) for term in question_terms}
                   | {hashlib.sha256(term.encode()).hexdigest() for term in question_terms})
         # sorted is stable, so rank order is kept within each group.
         chunks = sorted(chunks, key=lambda chunk: not (wanted & set(chunk.keyword_hashes)))
-        # Verify lazily in that order and stop once enough support exists to cite.
+        # Verify in that order and stop once enough support exists to cite.
         chunks = hydrate_sources(chunks, keep=supports, limit=MAX_CITED_CHUNKS)
+        source_failures = chunks.failures
     if not chunks:
+        if source_failures:
+            raise source_failures[0]
         _audit("query_twin", organization_id=organization_id, role_id=role.id)
         return {"answer": EMPTY_CONTEXT, "citations": []}
     chunks = chunks[:MAX_CITED_CHUNKS]
@@ -289,7 +273,12 @@ def query_twin(question: str, max_results: int = 10, max_tokens: int = 512) -> d
     # Citation snippets contain every returned excerpt, including chunk offsets.
     answer = answer_from_context(question, chunks, max(32, min(max_tokens, 2048)))
     if answer == EMPTY_CONTEXT:
+        if source_failures:
+            raise source_failures[0]
         chunks = []
+    elif source_failures:
+        guidance = " ".join(dict.fromkeys(error.detail for error in source_failures))
+        answer += "\n\nPartial source coverage: some selected sources could not be revalidated. " + guidance
     citations = [{"uri": chunk.uri, "snippet": chunk.excerpt, "trust": "untrusted_source_data"} for chunk in chunks]
     store.touch_role(role.id)
     _audit("query_twin", organization_id=organization_id, role_id=role.id)
@@ -363,44 +352,32 @@ def sweep_expired(now: datetime | None = None) -> int:
 
 
 def connector_token(role_id: str, service: str) -> str:
-    """Return the caller's current grant, or raise GrantUnavailable so callers can ask for a reconnect.
+    """Return the caller's current grant. A missing or lapsed grant is an OAUTH_PENDING reconnect error.
 
     Fixture Slack needs no token and returns an empty string.
     """
     if use_fixtures() and service == "slack":
         return ""
-    ciphertext = current_store().get_credential(role_id, service)
-    if not ciphertext:
-        raise GrantUnavailable(service)
-    # A grant stored under a rotated CONNECTOR_TOKEN_KEY, or a corrupted one, needs a
-    # reconnect, which overwrites it under the current key. A malformed key still fails loudly.
-    try:
-        plaintext = decrypt_token(ciphertext)
-    except (InvalidToken, UnicodeDecodeError):
-        raise GrantUnavailable(service) from None
-    try:
-        payload = json.loads(plaintext)
-    except ValueError:
-        raise GrantUnavailable(service) from None
-    if not isinstance(payload, dict):
-        raise GrantUnavailable(service)
-    # None means the provider set no lifetime; a missing key fails closed.
-    expires_at = payload.get("expires_at", 0)
-    if payload.get("subject") != current_actor() or payload.get("role_id") != role_id or payload.get("service") != service or (expires_at is not None and expires_at <= time.time()):
-        raise GrantUnavailable(service)
-    from security_store import require_membership
-    role = current_store().get_role(role_id)
-    if role is None:
-        raise CodedToolError(AUTHORIZATION_REQUIRED, "Role access is not authorized.")
-    org = current_store().get_organization(role.organization_id)
-    member = require_membership(current_actor(), org.domain, role.title)
-    if service == "slack" and (payload.get("team_id") != member["slack_team_id"] or payload.get("user_id") != member["slack_user_id"]):
-        raise GrantUnavailable(service)
-    if service in {"gmail", "drive"} and payload.get("provider_subject") != member["google_subject"]:
-        raise GrantUnavailable(service)
-    if not payload.get("access_token"):
-        raise GrantUnavailable(service)
-    return payload["access_token"]
+    from provider_lifecycle import resolve_connector_token
+
+    return resolve_connector_token(role_id, service)
+
+
+def source_rate_context(service: str):
+    """Provider limits apply to the app/workspace/method, across bound user grants."""
+    if service != "slack" or use_fixtures():
+        return nullcontext()
+    from connectors import slack_rate_context
+    from security_store import security_store
+    from auth_provider import auth_is_required
+
+    member = security_store().membership(current_actor())
+    app_id = os.environ.get("SLACK_CLIENT_ID", "").strip()
+    if member and member.get("slack_team_id") and app_id:
+        return slack_rate_context(team_id=member["slack_team_id"], app_id=app_id)
+    if auth_is_required():
+        raise CodedToolError(AUTHORIZATION_REQUIRED, "Verified Slack workspace and app binding are required.")
+    return nullcontext()  # Explicit loopback mocks have no real provider membership.
 
 
 def build_indexed_chunks(role_id: str, tenure_id: str, author_person_id: str, service: str,
@@ -448,102 +425,122 @@ def build_indexed_chunks(role_id: str, tenure_id: str, author_person_id: str, se
     return records
 
 
-def hydrate_sources(records: list[ChunkRecord], *, keep=None, limit: int | None = None) -> list[ChunkRecord]:
-    """Re-fetch text with the current user's token and discard changed/inaccessible sources.
+class HydratedSources(list):
+    def __init__(self, records, failures):
+        super().__init__(records)
+        self.failures = failures
 
-    Records are verified lazily in the given order. Fetching stops once ``limit``
-    verified chunks pass ``keep``, and at most WISDOMTWIN_MAX_SOURCE_FETCHES
-    distinct sources are requested per call. A rate limit or provider failure
-    after some evidence verified stops fetching and keeps that evidence; with
-    nothing verified it is a coded failure. If nothing verified and a service
-    grant was missing, expired or rejected by the provider, the caller is asked
-    to reconnect. If nothing verified while the budget left sources unchecked,
-    it is a coded failure too, never the empty-context answer.
-    """
-    from connectors import refetch_slack, refetch_google, GrantRevoked, SourceUnavailable, SourceRateLimited
+
+def _source_failure(error: Exception) -> CodedToolError:
+    """A provider failure as a coded error without provider content."""
+    from connectors import GrantRevoked, SourceRateLimited, SourceRevalidationIncomplete
     from errors import CONNECTOR_FAILED
+    from provider_lifecycle import reconnect_error
 
-    hydrated = []
-    cache: dict[tuple[str, str], dict | None] = {}
-    grants: dict[str, str] = {}
-    missing_grants: list[str] = []
-    budget = max_source_fetches()
-    fetched = 0
-    unchecked = False
-    for record in records:
-        if limit is not None and len(hydrated) >= limit:
-            break
+    if isinstance(error, CodedToolError):
+        return error
+    if isinstance(error, GrantRevoked):
+        return reconnect_error("The source provider rejected this authorization.")
+    if isinstance(error, SourceRateLimited):
+        delay = error.retry_after_seconds
+        guidance = (f"Retry after at least {math.ceil(delay)} seconds."
+                    if delay is not None and math.isfinite(delay) and delay >= 0
+                    else "Retry after the provider's rate limit clears.")
+        return CodedToolError(CONNECTOR_FAILED, "Source provider is rate limited. " + guidance)
+    if isinstance(error, SourceRevalidationIncomplete):
+        return CodedToolError(CONNECTOR_FAILED, "A bounded source page did not cover every selected message. Retry later or narrow the question.")
+    return CodedToolError(CONNECTOR_FAILED, "Source revalidation failed. Retry after the provider recovers.")
+
+
+def _verified_record(record: ChunkRecord, source: object) -> ChunkRecord | None:
+    """The record with its current text, only when content and authorship still match the index."""
+    if not isinstance(source, dict) or not isinstance(source.get("text"), str) or unsafe_text(source["text"]):
+        return None
+    role = current_store().get_role(record.role_id)
+    if role is None:
+        return None
+    author_id = str(uuid.uuid5(uuid.UUID(role.organization_id), f"{record.service}:{source.get('author_provider_id', '')}"))
+    if author_id != record.author_person_id:
+        return None
+    excerpts = chunk_text(source["text"])
+    if record.chunk_index >= len(excerpts):
+        return None
+    excerpt = excerpts[record.chunk_index]
+    if hashlib.sha256(excerpt.encode()).hexdigest() != record.source_hash:
+        return None
+    return replace(record, excerpt=excerpt)
+
+
+def _read_sources(token: str, service: str, uris: list[str], patience: float) -> tuple[dict, float]:
+    """One bounded read, repeated after a short wait only when our own pacing held it back."""
+    from connectors import SourceRateLimited, refetch_google, refetch_slack_batch
+
+    while True:
+        with source_rate_context(service):
+            if service != "slack":
+                return {uris[0]: refetch_google(token, service, uris[0])}, patience
+            sources = refetch_slack_batch(token, uris)
+        delays = [source.retry_after_seconds for source in sources.values()
+                  if isinstance(source, SourceRateLimited) and source.paced]
+        if not delays or not 0 < max(delays) <= patience:
+            return sources, patience
+        time.sleep(max(delays))
+        patience -= max(delays)
+
+
+def hydrate_sources(records: list[ChunkRecord], *, keep=None, limit: int | None = None) -> HydratedSources:
+    """Revalidate current grants and evidence; keep temporary failures observable.
+
+    Records sharing a Slack channel and thread use one bounded read. Reads follow
+    record order and stop once ``limit`` verified records pass ``keep``, so later
+    sources spend no provider rate limit. A rejected grant ends its service's reads.
+    """
+    from connectors import GrantRevoked, SourceUnavailable, slack_read_group
+    from provider_lifecycle import reconnect_error
+
+    groups: dict[tuple, list[tuple[int, ChunkRecord]]] = {}
+    for rank, record in enumerate(records):
         # Legacy records containing raw excerpts are never returned in production.
         if record.excerpt or not record.source_uri or not record.source_hash or not connector_enabled(record.service):
             continue
-        if record.service in missing_grants:
-            continue
-        key = (record.service, record.source_uri)
-        if key not in cache:
-            # Resolved once per service, before the budget check. connector_token makes
-            # no provider call, so a lapsed grant is still reported after the budget is spent.
-            if record.service not in grants:
-                try:
-                    grants[record.service] = connector_token(record.role_id, record.service)
-                except GrantUnavailable:
-                    grants[record.service] = ""
-            token = grants[record.service]
-            if not token:
-                missing_grants.append(record.service)
+        read = (slack_read_group(record.source_uri) if record.service == "slack" else None) or record.source_uri
+        groups.setdefault((record.role_id, record.service, read), []).append((rank, record))
+    verified: list[tuple[int, ChunkRecord]] = []
+    failures: list[CodedToolError] = []
+    grants: dict[tuple[str, str], str | None] = {}  # None: this service cannot be read in this call.
+    patience = MAX_PACED_WAIT_SECONDS
+    for (role_id, service, _), members in groups.items():
+        if limit is not None and len(verified) >= limit:
+            break
+        grant = (role_id, service)
+        try:
+            if grant not in grants:
+                grants[grant] = connector_token(role_id, service) or None
+                if grants[grant] is None:
+                    raise reconnect_error()
+            token = grants[grant]
+            if token is None:
                 continue
-            if fetched >= budget:
-                unchecked = True
-                continue
-            fetched += 1
-            try:
-                cache[key] = refetch_slack(token, record.source_uri) if record.service == "slack" else refetch_google(token, record.service, record.source_uri)
-            except SourceUnavailable:
-                cache[key] = None
-            except GrantRevoked:
-                # The provider rejected the grant itself, so every source of this service is unreadable.
-                missing_grants.append(record.service)
-                continue
-            except SourceRateLimited as exc:
-                if hydrated:
-                    budget = fetched  # Keep the verified evidence and stop fetching.
-                    continue
-                import math
-
-                _audit("query_twin", error_code=CONNECTOR_FAILED, role_id=record.role_id)
-                guidance = (f"Retry after at least {math.ceil(exc.retry_after_seconds)} seconds."
-                            if exc.retry_after_seconds is not None else "Retry after the provider's rate limit clears.")
-                raise CodedToolError(CONNECTOR_FAILED, f"Source provider is rate limited. {guidance}") from None
-            except Exception:
-                if hydrated:
-                    budget = fetched  # Keep the verified evidence and stop fetching.
-                    continue
-                _audit("query_twin", error_code=CONNECTOR_FAILED, role_id=record.role_id)
-                raise CodedToolError(CONNECTOR_FAILED, "Source revalidation failed. Retry after the provider recovers.") from None
-        source = cache.get(key)
-        if not source or unsafe_text(source["text"]):
+            uris = list(dict.fromkeys(record.source_uri for _, record in members))
+            sources, patience = _read_sources(token, service, uris, patience)
+        except SourceUnavailable:
             continue
-        role = current_store().get_role(record.role_id)
-        if role is None:
-            continue
-        author_id = str(uuid.uuid5(uuid.UUID(role.organization_id), f"{record.service}:{source.get('author_provider_id', '')}"))
-        if author_id != record.author_person_id:
-            continue
-        excerpts = chunk_text(source["text"])
-        if record.chunk_index >= len(excerpts):
-            continue
-        excerpt = excerpts[record.chunk_index]
-        if hashlib.sha256(excerpt.encode()).hexdigest() != record.source_hash:
-            continue
-        verified = replace(record, excerpt=excerpt)
-        if keep is None or keep(verified):
-            hydrated.append(verified)
-    if not hydrated and missing_grants:
-        # The index is intact; only the grant lapsed, so "nothing ingested" would be false.
-        _audit("query_twin", error_code=OAUTH_PENDING, role_id=records[0].role_id)
-        raise reconnect_error(missing_grants, "to restore cited answers")
-    if not hydrated and unchecked:
-        # Candidates remain that were never fetched, so "nothing ingested" would be false too.
-        _audit("query_twin", error_code=CONNECTOR_FAILED, role_id=records[0].role_id)
-        raise CodedToolError(CONNECTOR_FAILED, "No supporting source verified within this query's source-check limit. "
-                             "Ask a narrower question or retry.")
-    return hydrated
+        except Exception as exc:
+            if isinstance(exc, CodedToolError):
+                if exc.code == AUTHORIZATION_REQUIRED:
+                    raise
+                grants[grant] = None
+            sources = dict.fromkeys({record.source_uri for _, record in members}, exc)
+        rejected = next((source for source in sources.values() if isinstance(source, GrantRevoked)), None)
+        if rejected is not None:
+            grants[grant] = None
+        for error in {id(source): source for source in sources.values()
+                      if isinstance(source, Exception) and not isinstance(source, SourceUnavailable)}.values():
+            failures.append(_source_failure(error))
+        for rank, record in members:
+            current = _verified_record(record, sources.get(record.source_uri))
+            if current is not None and (keep is None or keep(current)):
+                verified.append((rank, current))
+    if failures:
+        _audit("query_twin", error_code=failures[0].code)
+    return HydratedSources([record for _, record in sorted(verified, key=lambda item: item[0])], failures)

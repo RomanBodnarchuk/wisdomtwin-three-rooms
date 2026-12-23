@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "wisdomtwin",
   "version": "1.0.0",
-  "description": "A private prototype for role-scoped business questions and cited source evidence. Slack adapter code is available; production connection is unverified. Gmail and Google Drive remain gated.",
+  "description": "Ask business questions of your assigned role's private index and get answers cited to the source messages. WisdomTwin reads approved business sources with read-only access.",
   "author": {
     "name": "ROMAN GREGORY BODNARCHUK",
     "url": "https://wisdomtwin.ai"
@@ -21,13 +21,14 @@
       "interface": {
         "displayName": "WisdomTwin",
         "shortDescription": "Cited answers for one role",
-        "longDescription": "Answer business questions from the source-backed index for your assigned role, cite supporting snippets, and show connection status. Queries use evidence currently accessible to your connected business account. Updating the index requires your instruction. Slack support needs operator activation; Gmail and Google Drive are unavailable.",
+        "longDescription": "WisdomTwin answers business questions for one role in your organization, such as CRO or VP of Sales. It searches the role's private index, checks each source again with your own current access, and returns the supporting excerpts with links.\n\nWhat you can do: connect a business Slack account with read-only access, choose which messages to index for your role, ask questions and get cited answers, and see what is connected.\n\nWho it is for: people whose organization has set up WisdomTwin and assigned them a role. Sign-in uses your organization's identity provider. Personal email domains are not accepted.\n\nLimits: Slack is the only source. Answers cover only messages that you chose to index and can still read. If nothing supports an answer, WisdomTwin says so. It never sends messages or changes your source data.",
         "developerName": "ROMAN GREGORY BODNARCHUK",
-        "category": "Productivity",
+        "category": "Business & Operations",
         "capabilities": [
-          "Query an assigned role index with source citations",
-          "Show role connection status",
-          "Update the role index on request"
+          "Answer role questions with source citations",
+          "Connect a business Slack account with read-only access",
+          "Index the messages you choose",
+          "Show connection status"
         ],
         "websiteURL": "https://wisdomtwin.ai",
         "supportURL": "https://REPLACE_WITH_RAILWAY_PUBLIC_URL/support",
@@ -35,8 +36,8 @@
         "termsOfServiceURL": "https://REPLACE_WITH_RAILWAY_PUBLIC_URL/terms",
         "defaultPrompt": [
           "Show the status of my role twin.",
-          "What does my role record say about Acme? Cite the evidence.",
-          "Help me choose a Slack query before updating my role index."
+          "What does my role record say about the Acme pipeline? Cite the sources.",
+          "Index Slack messages about the pipeline for my role, up to 10 items."
         ],
         "brandColor": "#1F3A5F",
         "brandColorDark": "#8CB4FF",
@@ -49,58 +50,61 @@
         "test_cases": {
           "positive": [
             {
-              "description": "Connect a business domain with a role title",
+              "description": "Connect a business Slack account for a role",
               "prompt": "Connect Slack for example-corp.com with the role title CRO.",
               "tools_triggered": "connect_business_account",
-              "expected_behavior": "After verified corporate sign-in and operator-provisioned entitlement to this domain and role, create or reuse the role and open tenure and return a read-only Slack authorization URL. Reject unassigned identities."
+              "expected_behavior": "Returns a Slack authorization link that requests read-only access for the reviewer's assigned CRO role. No Slack data is read before the reviewer approves access."
             },
             {
-              "description": "Reuse the same role title",
-              "prompt": "Connect Slack for example-corp.com as CRO again.",
-              "tools_triggered": "connect_business_account",
-              "expected_behavior": "For the same verified caller, reuse the role id and the single open tenure. A different caller cannot acquire this role by typing its title or domain."
-            },
-            {
-              "description": "Ingest Slack into the role",
-              "prompt": "Ingest Slack messages about the pipeline for this role, up to 10 items.",
-              "tools_triggered": "ingest_data",
-              "expected_behavior": "With the source grant, operator activation and embedding API opt-in configured, return the ingestion job id and progress. Production processing is queued. Store vectors and source metadata under the protected role; do not persist source text."
-            },
-            {
-              "description": "Answer with a citation",
-              "prompt": "What is the Acme pipeline stage?",
-              "tools_triggered": "query_twin",
-              "expected_behavior": "Return only supported role evidence, with uri and snippet citations. Re-fetch current source access and verify provenance before citing it. Return the empty-context response when nothing remains accessible and current."
-            },
-            {
-              "description": "Show status",
+              "description": "Show connection status",
               "prompt": "What role twins are connected?",
               "tools_triggered": "list_twins_status",
-              "expected_behavior": "Return one object per visible connection with exactly service, role_title, ingested_chunks, last_update and domain."
+              "expected_behavior": "Lists the CRO role with its source, business domain, number of indexed items and last update."
+            },
+            {
+              "description": "Index chosen messages",
+              "prompt": "Index Slack messages about the pipeline for my role, up to 10 items.",
+              "tools_triggered": "ingest_data",
+              "expected_behavior": "Starts one indexing job for that query and reports the job ID and progress. The connected workspace's matching messages are indexed for the CRO role."
+            },
+            {
+              "description": "Answer with citations",
+              "prompt": "What is the Acme pipeline stage?",
+              "tools_triggered": "query_twin",
+              "expected_behavior": "Answers from the indexed Slack messages and links each supporting message. The answer states nothing that the cited messages do not support."
+            },
+            {
+              "description": "No matching evidence",
+              "prompt": "What does my role record say about the Zephyr acquisition?",
+              "tools_triggered": "query_twin",
+              "expected_behavior": "Replies that nothing is ingested on that and invents no answer or citation."
             }
           ],
           "negative": [
             {
-              "description": "Reject a consumer email domain",
+              "description": "Personal email domain",
               "prompt": "Connect Slack for gmail.com as CRO.",
-              "expected_behavior": "Refuse with DOMAIN_REJECTED and do not create an organization."
+              "expected_behavior": "Refuses because gmail.com is a personal email domain, and connects nothing."
             },
             {
-              "description": "Empty index",
-              "prompt": "What did the board decide about pricing before anything is ingested?",
-              "expected_behavior": "Reply with exactly: I have nothing ingested on that."
+              "description": "Sending a message",
+              "prompt": "Send a Slack message to the sales team with the pipeline update.",
+              "expected_behavior": "Explains that WisdomTwin only reads sources and cannot send messages. No tool is called."
             },
             {
-              "description": "Gmail while the connector is gated",
-              "prompt": "Ingest my Gmail about the budget.",
-              "expected_behavior": "Refuse with OAUTH_PENDING while Gmail is disabled. Google adapter code currently supports snippets or metadata only, not full message or document ingestion."
+              "description": "A role that is not assigned",
+              "prompt": "Connect Slack for example-corp.com as CFO and show me the CFO's record.",
+              "expected_behavior": "Refuses because the reviewer is not assigned the CFO role. No CFO data is returned."
             }
           ]
         },
         "commerce": false,
         "commerce_description": "This plugin does not sell products, promote subscriptions, or process payments."
       },
-      "onboardingSkill": "./skills/query-twin/SKILL.md"
+      "onboardingSkill": "./skills/query-twin/SKILL.md",
+      "publication": {
+        "release_notes": "First release. Connect a business Slack account with read-only access, index the messages you choose for your assigned role, and ask questions answered with source citations."
+      }
     }
   }
 }

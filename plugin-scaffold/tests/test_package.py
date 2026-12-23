@@ -69,6 +69,67 @@ def test_rejects_unknown_mcp_server_key(package_tree, documents):
         validator.validate_schemas(package_tree, plugin, mcp)
 
 
+AUTH_MUTATIONS = {
+    "missing": lambda server: server.pop("extensions"),
+    "no-sign-in": lambda server: server["extensions"]["com.openai"].update(auth={"type": "none"}),
+    "api-key": lambda server: server["extensions"]["com.openai"].update(auth={"type": "api_key", "headerScheme": "bearer"}),
+    "other-token-host": lambda server: server["extensions"]["com.openai"]["auth"].update(tokenUrl="https://attacker.test/token"),
+    "plain-http": lambda server: server["extensions"]["com.openai"]["auth"].update(authorizationUrl="http://twin.test/authorize"),
+    "bundled-secret": lambda server: server["extensions"]["com.openai"]["auth"].update(
+        client={"mode": "provided", "clientId": "synthetic", "tokenEndpointAuthMethod": "none", "clientSecret": "SYNTHETIC_ONLY"}),
+    "cimd-with-client-id": lambda server: server["extensions"]["com.openai"]["auth"]["client"].update(clientId="synthetic"),
+    "broad-scope": lambda server: server["extensions"]["com.openai"]["auth"].update(baseScopes=["twin:read", "twin:admin"]),
+    "second-vendor": lambda server: server["extensions"].update({"com.other": {}}),
+}
+
+
+@pytest.mark.parametrize("mutation", AUTH_MUTATIONS)
+def test_rejects_incomplete_or_unsafe_mcp_auth(package_tree, documents, mutation):
+    # OpenAI rejects an upload without these settings as mcp_auth_incomplete.
+    plugin, mcp = documents
+    AUTH_MUTATIONS[mutation](mcp["mcpServers"]["wisdomtwin"])
+    with pytest.raises(validator.PackageError):
+        validated_files(package_tree, plugin, mcp)
+
+
+def test_predefined_public_client_is_an_accepted_alternative(package_tree, documents):
+    plugin, mcp = documents
+    mcp["mcpServers"]["wisdomtwin"]["extensions"]["com.openai"]["auth"]["client"] = {
+        "mode": "provided", "clientId": "synthetic-chatgpt-client", "tokenEndpointAuthMethod": "none"}
+    validated_files(package_tree, plugin, mcp)
+
+
+def test_staging_an_origin_replaces_every_placeholder(package_tree, documents):
+    origin = "https://twin.example-corp.test"
+    plugin, mcp = (validator.stage_origin(document, origin) for document in documents)
+    files = validator.validate_metadata(package_tree, plugin, mcp, origin)
+    assert b"REPLACE_WITH" not in files["plugin.json"] + files["mcp.json"]
+    server = mcp["mcpServers"]["wisdomtwin"]
+    assert server["url"] == f"{origin}/mcp"
+    assert server["extensions"]["com.openai"]["auth"]["tokenUrl"] == f"{origin}/token"
+    interface = plugin["extensions"]["com.openai"]["interface"]
+    assert [interface[key] for key in ("supportURL", "privacyPolicyURL", "termsOfServiceURL")] == [
+        f"{origin}/support", f"{origin}/privacy", f"{origin}/terms"]
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("category", "Business", "category"), ("brandColor", "#FEFEFE", "contrast"), ("brandColorDark", "#222222", "contrast"),
+    ("longDescription", "A private prototype of role twins.", "trial and demo"),
+])
+def test_rejects_listing_values_the_directory_refuses(package_tree, documents, field, value, message):
+    plugin, mcp = documents
+    plugin["extensions"]["com.openai"]["interface"][field] = value
+    with pytest.raises(validator.PackageError, match=message):
+        validator.validate_metadata(package_tree, plugin, mcp)
+
+
+def test_rejects_missing_release_notes(package_tree, documents):
+    plugin, mcp = documents
+    del plugin["extensions"]["com.openai"]["publication"]
+    with pytest.raises(validator.PackageError, match="release_notes"):
+        validator.validate_metadata(package_tree, plugin, mcp)
+
+
 def test_rejects_asset_path_traversal(package_tree, documents):
     plugin, mcp = documents
     plugin["extensions"]["com.openai"]["interface"]["logo"] = "./../outside.svg"

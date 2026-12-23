@@ -3,7 +3,22 @@
   "mcpServers": {
     "wisdomtwin": {
       "type": "streamable-http",
-      "url": "https://REPLACE_WITH_RAILWAY_PUBLIC_URL/mcp"
+      "url": "https://REPLACE_WITH_RAILWAY_PUBLIC_URL/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://REPLACE_WITH_RAILWAY_PUBLIC_URL/authorize",
+            "tokenUrl": "https://REPLACE_WITH_RAILWAY_PUBLIC_URL/token",
+            "client": {
+              "mode": "cimd"
+            },
+            "baseScopes": [
+              "twin:read"
+            ]
+          }
+        }
+      }
     }
   }
 }

@@ -49,7 +49,8 @@ def run_job(job_id: str, subject: str | None = None):
 
 
 def _run_claimed_job(store, job):
-    from service import GrantUnavailable, build_indexed_chunks, connector_token, reconnect_error
+    from service import build_indexed_chunks, connector_token, source_rate_context
+    from provider_lifecycle import reconnect_error
     from domain import connector_enabled, MONTHLY_CHUNK_QUOTA
     from errors import OAUTH_PENDING, CONNECTOR_FAILED
 
@@ -61,19 +62,16 @@ def _run_claimed_job(store, job):
         if not connector_enabled(job.service):
             raise CodedToolError(OAUTH_PENDING, "The source connector is unavailable.")
         store.update_job(job.id, status="running", progress=10, chunks_ingested=0)
-        try:
-            token = connector_token(role.id, job.service)
-        except GrantUnavailable:
-            # A lapsed grant needs the user, not a retry: OAUTH_PENDING is never retried below.
-            raise reconnect_error([job.service], "before ingesting again") from None
+        token = connector_token(role.id, job.service)
         fetcher = {"slack": fetch_slack, "gmail": fetch_gmail, "drive": fetch_drive}.get(job.service)
         if fetcher is None:
             raise CodedToolError(CONNECTOR_FAILED, "Unsupported source provider.")
         try:
-            items = fetcher(token, job.query, job.max_items)
+            with source_rate_context(job.service):
+                items = fetcher(token, job.query, job.max_items)
         except GrantRevoked:
-            # The provider revoked or expired the grant itself: like a lapsed grant, never retried.
-            raise reconnect_error([job.service], "before ingesting again") from None
+            # The provider rejected the grant itself: the user must reconnect, so it is never retried below.
+            raise reconnect_error("The source provider rejected this authorization.") from None
         store.update_job(job.id, status="running", progress=40, chunks_ingested=0)
         remaining = MONTHLY_CHUNK_QUOTA - store.monthly_chunk_count(role.organization_id)
         skipped = Counter()
