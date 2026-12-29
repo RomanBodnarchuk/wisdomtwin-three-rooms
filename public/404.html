@@ -9,8 +9,11 @@
         var path = location.pathname || '';
         var onPages = path.indexOf('/wisdomtwin-three-rooms') === 0;
         var base = onPages ? '/wisdomtwin-three-rooms/' : '/';
-        if (/\.pdf$/i.test(path)) {
-          location.replace(base + 'WisdomTwin-Investor-Deck.pdf');
+        if (/\.pdf$/i.test(path) || /\/invest(\/|$)/i.test(path)) {
+          document.addEventListener('DOMContentLoaded', function () {
+            document.title = 'Investor materials | WisdomTwin';
+            document.body.innerHTML = '<p>The investor materials are being updated. Please email <a href="mailto:roman@wisdomtwin.ai" style="color:#4FD1C5">roman@wisdomtwin.ai</a> for the current version.</p>';
+          });
           return;
         }
         location.replace(base);
